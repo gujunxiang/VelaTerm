@@ -33,6 +33,7 @@ import { cancelSubmissionTranslation, sendOriginalSubmission } from "./outbox";
 import { ModelCatalogStatus } from "./ModelCatalogStatus";
 import { useChatModels } from "./useChatModels";
 import { useT, type I18nKey } from "../../../i18n";
+import { onAntigravityModelsChanged } from "../../../ipc/events";
 import {
   chatAutoContinueCancel,
   chatInterrupt,
@@ -88,7 +89,7 @@ import {
   type QueuedMessage,
   type SendBehavior,
 } from "../../../ipc/chat";
-import { attachImages, restoreAttachment, MAX_IMAGE_BYTES, MAX_IMAGES, type Attachment } from "./attachments";
+import { attachImages, attachmentRejectionNote, restoreAttachment, MAX_IMAGES, type Attachment } from "./attachments";
 import { attachChatInputGuard } from "./inputGuard";
 import { useTextFieldMenu } from "./useTextFieldMenu";
 import { attachInputLatencyLog } from "./inputLatency";
@@ -111,7 +112,7 @@ import { ConversationViewHint } from "./ConversationViewHint";
 import { AgentMissingNotice } from "./AgentMissingNotice";
 import { AgentVersionBadge } from "./AgentVersionBadge";
 import { isShareSurface } from "../../../ipc/shareBase";
-import { isAgentNotInstalledError, mapBackendError } from "../../../ipc/backendError";
+import { formatSubmissionError, isAgentNotInstalledError, mapBackendError, stripAnsi } from "../../../ipc/backendError";
 import { usePermissionRestart } from "./permissionRestart";
 import { PermissionCard, type PermissionAnswer } from "./permissionCards";
 import { AssistRequests } from "../../Assist/AssistRequests";
@@ -133,7 +134,7 @@ import {
 import "./session-view.css";
 import { onTransportReconnect, onTransportDisconnect } from "../../../ipc/transport";
 import { TranslationTime } from "../../../translation/Time";
-import { useOutbox, emptySubmissions, acknowledgeSubmissions, createSubmission, deliverSubmission, discardSubmission, retrySubmission, submissionsFor, ChatVersions, unconfirmedSubmissionRows } from "./outbox";
+import { useOutbox, emptySubmissions, acknowledgeSubmissions, createSubmission, deliverSubmission, discardSubmission, reconcileConfirmedSubmissions, retrySubmission, SENT_RECONCILE_MS, submissionsFor, ChatVersions, unconfirmedSubmissionRows } from "./outbox";
 import { cachedChat, cacheChat, mergeRows, reconcileChat, chatSyncMetrics, limitHistoryWindow } from "./chatCache";
 import { ChatSearch } from "./ChatSearch";
 import { HistorySearch } from "./HistorySearch";
@@ -320,6 +321,7 @@ export function ChatPane({
   // A sync that hit a stale cursor: the next one starts over without the reader id or the row anchor
   // remembered from an index the server has since rebuilt.
   const coldSync = useRef(false);
+  const tailSyncRequested = useRef(false);
   const refreshRef = useRef<(cold?: boolean) => Promise<void>>(async () => {});
   // The reader only keeps the server's index alive and lets it cancel a scan; page cursors are row ids.
   // A reader the server has already reclaimed is therefore dropped rather than reused.
@@ -338,6 +340,21 @@ export function ChatPane({
   useEffect(() => {
     acknowledgeSubmissions(session.id, [...rows, ...queue].map(row => row.id));
   }, [session.id, rows, queue, pendingSubmissions]);
+  // Reconcile against an authoritative snapshot if a confirmed submission's live row event never arrived.
+  useEffect(() => {
+    if (historyOnly || syncState !== "ready") return;
+    const known = new Set([...rows, ...queue].map(row => row.id));
+    const overdue = pendingSubmissions.filter(
+      item => (item.status === "sent" || item.status === "queued") && !item.reconciled && item.confirmedAt !== undefined && !known.has(item.id),
+    );
+    if (overdue.length === 0) return;
+    const earliest = Math.min(...overdue.map(item => item.confirmedAt!));
+    const delay = Math.max(0, SENT_RECONCILE_MS - (Date.now() - earliest));
+    const timer = window.setTimeout(() => {
+      void refreshRef.current();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [historyOnly, syncState, rows, queue, pendingSubmissions]);
   const [steeringQueue, setSteeringQueue] = useState(false);
   const steeringQueueRef = useRef(false);
   /** The queued message being rewritten in place, and the text so far. */
@@ -359,7 +376,22 @@ export function ChatPane({
   }, []);
   // Images pasted or dropped into the composer, waiting to go out with whatever is being written. They
   // belong to this pane rather than to the session: nothing has been handed over until send is pressed.
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachments, setAttachmentsState] = useState<Attachment[]>([]);
+  const attachmentsRef = useRef(attachments);
+  const setAttachments = useCallback((next: SetStateAction<Attachment[]>) => {
+    const items = typeof next === "function" ? next(attachmentsRef.current) : next;
+    attachmentsRef.current = items;
+    setAttachmentsState(items);
+  }, []);
+  const attachEpoch = useRef(0);
+  const attachQueue = useRef(Promise.resolve());
+  useEffect(() => {
+    attachEpoch.current += 1;
+    const epoch = attachEpoch.current;
+    return () => {
+      if (attachEpoch.current === epoch) attachEpoch.current += 1;
+    };
+  }, [session.id]);
   /** Why the last paste or drop was not taken in full — shown above the thumbnails, not in the transcript. */
   const [attachNote, setAttachNote] = useState<string | null>(null);
   const [permissions, setPermissions] = useState<ChatPermission[]>([]);
@@ -423,6 +455,29 @@ export function ChatPane({
   const [autoContinue, setAutoContinue] = useState<ChatAutoContinue | null>(null);
   /** Bumped when the agent reports its own catalogue, so the model list is read again. */
   const [catalogueVersion, setCatalogueVersion] = useState(0);
+  const wasHidden = useRef(hidden);
+  useEffect(() => {
+    const previouslyHidden = wasHidden.current;
+    wasHidden.current = hidden;
+    if (!historyOnly && session.kind === "antigravity" && previouslyHidden && !hidden) {
+      setCatalogueVersion((v) => v + 1);
+    }
+  }, [hidden, historyOnly, session.kind, session.id]);
+  useEffect(() => {
+    if (historyOnly || session.kind !== "antigravity") return;
+    let active = true;
+    let stop: (() => void) | null = null;
+    void onAntigravityModelsChanged(() => {
+      if (active) setCatalogueVersion((v) => v + 1);
+    }).then((unlisten) => {
+      if (active) stop = unlisten;
+      else unlisten();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      stop?.();
+    };
+  }, [historyOnly, session.kind]);
   const { models: catalogue, loading: modelsLoading, failed: modelsFailed, retry: retryModels } = useChatModels(session.id, catalogueVersion, !historyOnly);
   /** Backend-owned start of the logical turn currently in flight. */
   const [actionFeedback, setActionFeedback] = useState("");
@@ -615,21 +670,23 @@ export function ChatPane({
 
   /** Add or replace rows by id. The engine addresses rows this way so a message can be revised as it lands. */
   const applyRows = useCallback((incoming: ChatRow[]) => {
+    const pendingIds = new Set(submissionsFor(session.id).map(item => item.id));
     setRows(prev => {
       const known = snapshotRef.current;
-      if (known?.protocolVersion !== 2) return mergeRows(prev, incoming, known?.hasMore ?? false);
-      // A window parked mid-history only revises what it shows. A window that holds the end keeps every
-      // live row, wherever the reader is, and gives up its oldest rows instead.
-      const visible = known.hasNewer ? incoming.filter(row => prev.some(current => current.id === row.id)) : incoming;
-      const window = limitHistoryWindow(mergeRows(prev, visible, known.hasMore ?? false), known.hasNewer ? "older" : "newer");
+      if (known?.protocolVersion !== 2) return mergeRows(prev, incoming, known?.hasMore ?? false, pendingIds);
+      // A window parked mid-history only revises what it shows, unless the reader just pinned to the
+      // end to send a message while the tail refresh is still in flight.
+      const parked = Boolean(known.hasNewer) && !(pinnedRef.current && pendingIds.size > 0);
+      const visible = parked ? incoming.filter(row => prev.some(current => current.id === row.id)) : incoming;
+      const window = limitHistoryWindow(mergeRows(prev, visible, known.hasMore ?? false, pendingIds), parked ? "older" : "newer");
       // Dropping rows above a reader who scrolled up would slide the text out from under them.
       if (window.droppedBefore && !pinnedRef.current) prependScroll.current ??= readingAnchor();
       if (window.droppedBefore) setHasMore(true);
       if (window.droppedAfter) setHasNewer(true);
-      snapshotRef.current = { ...known, hasMore: known.hasMore || window.droppedBefore, hasNewer: known.hasNewer || window.droppedAfter };
+      snapshotRef.current = { ...known, hasMore: known.hasMore || window.droppedBefore, hasNewer: parked ? (known.hasNewer || window.droppedAfter) : window.droppedAfter };
       return window.rows;
     });
-  }, []);
+  }, [session.id]);
 
   // Follow the conversation, then start the agent. Subscribing first means nothing said during startup is
   // missed; the snapshot afterwards covers anything that happened before this pane existed.
@@ -639,6 +696,9 @@ export function ChatPane({
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let syncFailures = 0;
     let syncError: string | null = null;
+    // Remember a handshake error while a submission is waiting for the native session to open so
+    // the exit that follows rejects the waiter with the structured reason instead of raw stderr.
+    let startupError: string | null = null;
     let initialLocation = true;
     indexReader.current = undefined;
     setTurnStartedAt(undefined);
@@ -664,9 +724,23 @@ export function ChatPane({
           setUserMessages(event.userMessages ?? []);
           {
             const window = snapshotRef.current?.protocolVersion === 2 ? limitHistoryWindow(event.rows, "newer") : undefined;
-            setRows(window?.rows ?? event.rows);
-            setHasMore((event.hasMore ?? false) || (window?.droppedBefore ?? false));
-            setHasNewer(window?.droppedAfter ?? false);
+            const nextRows = window?.rows ?? event.rows;
+            const nextHasMore = (event.hasMore ?? false) || (window?.droppedBefore ?? false);
+            const nextHasNewer = window?.droppedAfter ?? false;
+            setRows(nextRows);
+            setHasMore(nextHasMore);
+            setHasNewer(nextHasNewer);
+            if (snapshotRef.current) {
+              snapshotRef.current = {
+                ...snapshotRef.current,
+                userMessages: event.userMessages ?? [],
+                rows: nextRows,
+                hasMore: nextHasMore,
+                hasNewer: nextHasNewer,
+                rowsRevision: event.revision ?? snapshotRef.current.rowsRevision,
+                ...(event.epoch !== undefined ? { startedAt: event.epoch } : {}),
+              };
+            }
           }
           setPendingRewind((pending) =>
             pending && event.rows.some((row) => row.id === pending.rowId) ? pending : null,
@@ -683,12 +757,17 @@ export function ChatPane({
           versions.queue = 0;
           {
             const window = snapshotRef.current?.protocolVersion === 2 ? limitHistoryWindow(event.rows ?? [], "newer") : undefined;
-            setRows(window?.rows ?? event.rows ?? []);
-            setHasMore((event.hasMore ?? false) || (window?.droppedBefore ?? false));
-            setHasNewer(window?.droppedAfter ?? false);
+            const nextRows = window?.rows ?? event.rows ?? [];
+            const nextHasMore = (event.hasMore ?? false) || (window?.droppedBefore ?? false);
+            const nextHasNewer = window?.droppedAfter ?? false;
+            setRows(nextRows);
+            setHasMore(nextHasMore);
+            setHasNewer(nextHasNewer);
+            setQueue([]);
+            snapshotRef.current = snapshotRef.current?.protocolVersion === 2
+              ? { ...snapshotRef.current, userMessages: event.userMessages ?? [], rows: nextRows, queue: [], hasMore: nextHasMore, hasNewer: nextHasNewer, startedAt: event.epoch, rowsRevision: event.revision }
+              : undefined;
           }
-          setQueue([]);
-          snapshotRef.current = snapshotRef.current?.protocolVersion === 2 ? { ...snapshotRef.current, rows: [], queue: [], startedAt: event.epoch, rowsRevision: event.revision } : undefined;
           setEditing(null);
           setPermissions([]);
           setPendingPermissionMode(null);
@@ -717,6 +796,7 @@ export function ChatPane({
           setConfigKeys(event.keys);
           break;
         case "session":
+          startupError = null;
           setCatalogueVersion(v => v + 1);
           sessionWaiters.current.splice(0).forEach((waiter) => waiter.resolve());
           if (event.model) setModel(event.model);
@@ -753,6 +833,7 @@ export function ChatPane({
         // the same runtime a terminal writes, which is why these two facts go there rather than staying
         // in this pane: without them it shows "—" for started, uptime, and this session's CPU.
         case "process":
+          startupError = null;
           setEngineRunning(true);
           setImageSupport(null);
           setRewindScopes(event.rewindScopes ?? []);
@@ -779,27 +860,39 @@ export function ChatPane({
           stopping.current = false;
           setTurnStartedAt(undefined);
           break;
-        case "exited":
+        case "exited": {
           stopping.current = false;
           setActionFeedback("");
           setEngineRunning(false);
           setImageSupport(null);
           setTurnStartedAt(undefined);
+          const cleanStderr = stripAnsi(event.stderr).trim();
+          const handedError = startupError;
+          startupError = null;
+          const rawReason = handedError ?? (cleanStderr || t("chat.exited", event.code));
+          const mappedReason = mapBackendError(rawReason);
+          const waiters = sessionWaiters.current.splice(0);
           // A process the application let go — its view closed here or on another device — is not
           // the agent failing; the next message simply starts it again. An agent that failed its
-          // handshake has already said why. That message is the one worth keeping; the exit that
-          // follows it only adds a code nobody can act on.
-          if (!event.released) {
-            setError((prev) => prev ?? (event.stderr.trim() || t("chat.exited", event.code)));
+          // handshake has already said why. When a submission was waiting on startup, that inline
+          // failure row owns the error so the same banner is not duplicated below it.
+          if (waiters.length > 0) {
+            if (handedError) {
+              const mappedHanded = mapBackendError(handedError);
+              setError((prev) => (prev === mappedHanded ? null : prev));
+            }
+            waiters.forEach((waiter) => waiter.reject(new Error(rawReason)));
+          } else if (!event.released) {
+            setError((prev) => prev ?? mappedReason);
           }
-          // No session will open now, so stop waiting for one instead of stalling until the timeout.
-          sessionWaiters.current.splice(0).forEach((waiter) => waiter.reject(new Error(event.stderr.trim() || t("chat.exited", event.code))));
           break;
+        }
         case "error":
           if (stopping.current) {
             stopping.current = false;
             setActionFeedback("");
           }
+          if (sessionWaiters.current.length > 0) startupError = event.message;
           // A late permission rejection arrives on this channel rather than as a command failure; it is
           // still a restart request, so it must open the confirmation instead of a bare error.
           if (!permissionRestart.handleError(event.message)) setError(mapBackendError(event.message));
@@ -867,13 +960,19 @@ export function ChatPane({
         // index the server has rebuilt, and repeating it would fail the same way every time. The wire
         // protocol this pane already speaks is kept.
         const protocol = snapshotRef.current?.protocolVersion;
+        const tailRequested = tailSyncRequested.current;
+        tailSyncRequested.current = false;
+        if (tailRequested && snapshotRef.current?.pendingLocation) {
+          snapshotRef.current = { ...snapshotRef.current, pendingLocation: undefined };
+        }
         const known = cold ? undefined : snapshotRef.current;
-        if (cold) initialLocation = false;
+        if (cold || tailRequested) initialLocation = false;
         const location = known?.pendingLocation ?? (initialLocation ? { ...historyLocation(session.id), ...(initialRowId ? {anchor:initialRowId} : {
           ...(initialMessageIndex!==undefined ? {messageIndex: initialMessageIndex} : {}), ...(initialRecordOffset!==undefined ? {recordOffset: initialRecordOffset} : {}) }) } : {});
         const hasLocation = Boolean(location.before || location.after || location.anchor || location.messageIndex!==undefined || location.recordOffset!==undefined);
         // Cleared when the requested location no longer exists and the recent rows are shown instead.
         let located = hasLocation;
+        const syncStartedAt = Date.now();
         let response: ChatSnapshot;
         try {
           response = await chatSnapshot(session.id, { historyOnly,
@@ -909,7 +1008,8 @@ export function ChatPane({
         indexReader.current = response.readJobId;
         initialLocation = false;
         const pendingEvents = buffered ?? [];
-        const snapshot = reconcileChat(response, rowsRef.current, pendingEvents);
+        const pendingIds = new Set(submissionsFor(session.id).map(item => item.id));
+        const snapshot = reconcileChat(response, rowsRef.current, pendingEvents, pendingIds);
         if (located) {
           pinnedRef.current = false;setAway(true);
           if (location.anchor || snapshot.locatedRowId) {const anchor=snapshot.locatedRowId ?? location.anchor!;pendingHistoryHit.current = { rowId: anchor, snippet: "", offset: 0 };setSearchTarget(anchor);}
@@ -927,6 +1027,12 @@ export function ChatPane({
           setHistoryCoverage(snapshot.coverage);
           snapshotRef.current = snapshot;
           cacheChat(cacheId, snapshotRef.current);
+          reconcileConfirmedSubmissions(
+            session.id,
+            syncStartedAt,
+            [...snapshot.rows, ...snapshot.queue].map(row => row.id),
+            !snapshot.hasNewer && Boolean(snapshot.hasMore || snapshot.rows.length > 0),
+          );
         }
         setSyncState("ready");
         synced = true;
@@ -1034,6 +1140,8 @@ export function ChatPane({
         if (coldSync.current && !disposed && !failed) {
           coldSync.current = false;
           void refresh(true);
+        } else if (tailSyncRequested.current && !disposed && !failed) {
+          void refresh();
         }
         // Events were rendered as they arrived, including when the snapshot failed.
         void events;
@@ -1626,6 +1734,7 @@ export function ChatPane({
     setAway(false);
     if (snapshotRef.current?.protocolVersion === 2 && snapshotRef.current.hasNewer) {
       window.history.pushState(null, "", historyPageURL(session.id, "after"));
+      tailSyncRequested.current = true;
       void refreshRef.current();
     }
     const el = scrollRef.current;
@@ -2027,7 +2136,7 @@ export function ChatPane({
    * Files that do not fit are left out rather than failing the whole paste, and the note explains which —
    * a screenshot silently disappearing is worse than one that says why it did.
    */
-  const addFiles = async (files: File[]) => {
+  const addFiles = (files: File[]) => {
     if (!acceptsChatImages(session.kind) || imageSupport === false) {
       setAttachNote(
         imageSupport === false
@@ -2036,18 +2145,22 @@ export function ChatPane({
       );
       return;
     }
-    const { attachments: next, rejected } = await attachImages(attachments, files);
-    setAttachments(next);
-    const first = rejected[0];
-    setAttachNote(
-      !first
-        ? null
-        : first.reason === "tooMany"
-          ? t("chat.attach.tooMany", MAX_IMAGES)
-          : first.reason === "tooLarge"
-            ? t("chat.attach.tooLarge", first.name, MAX_IMAGE_BYTES / (1024 * 1024))
-            : t("chat.attach.unreadable", first.name),
-    );
+    const epoch = attachEpoch.current;
+    attachQueue.current = attachQueue.current.then(async () => {
+      if (epoch !== attachEpoch.current) return;
+      const base = attachmentsRef.current;
+      const maxMb = useTermStore.getState().chatImageMaxMb;
+      const { attachments: next, rejected } = await attachImages(base, files, { maxBytes: maxMb * 1024 * 1024 });
+      if (epoch !== attachEpoch.current) return;
+      const added = next.slice(base.length);
+      const latest = attachmentsRef.current;
+      const slots = Math.max(0, MAX_IMAGES - latest.length);
+      if (added.length > slots) rejected.push({ reason: "tooMany" });
+      if (slots > 0 && added.length > 0) {
+        setAttachments([...latest, ...added.slice(0, slots)]);
+      }
+      setAttachNote(attachmentRejectionNote(rejected, maxMb, t));
+    }).catch(() => {});
   };
 
   /** Put dropped file paths into the draft at the caret, spaced off from the text around them. */
@@ -2540,7 +2653,7 @@ export function ChatPane({
       {!readOnly && (item.status === "failed" || item.status === "unknown") && <button className="vlx-btn" disabled={submissionReceipts !== true} onClick={() => void retrySubmission(session.id, item, item.status === "failed" && !engineRunning ? startSubmissionAgent : undefined, () => translation.refresh(true)).then(receipt => finishSubmission(item, receipt))}>
         {t(item.status === "unknown" ? "chat.submission.check" : "common.retry")}
       </button>}
-      {item.error && item.status !== "canceled" && !isAgentNotInstalledError(item.error) && <ErrorRow message={item.translation ? translationError(item.error, t) : item.error} />}
+      {item.error && item.status !== "canceled" && !isAgentNotInstalledError(item.error) && <ErrorRow message={item.translation ? translationError(item.error, t) : formatSubmissionError(item.error)} />}
     </div>;
   };
 
@@ -2691,7 +2804,15 @@ export function ChatPane({
   // key one click away from the message box rather than in the app's Settings.
   if (session.kind === "deepseek") composerChips.push({ id: "deepseekApi", node: <DeepSeekApiChip /> });
   // The account menu disables itself while a sign-in is unresolved; the inline panel handles that flow.
-  const authProvider = session.kind === "claude" ? "Claude" : session.kind === "codex" ? "Codex" : session.kind === "zcode" ? "ZCode" : null;
+  const authProvider = session.kind === "claude"
+    ? "Claude"
+    : session.kind === "codex"
+      ? "Codex"
+      : session.kind === "zcode"
+        ? "ZCode"
+        : session.kind === "antigravity"
+          ? "Antigravity"
+          : null;
   // A check at open finds a missing sign-in before any process exists to report it. A sign-in under way wins.
   const authState: ChatAuthState | undefined = signInMissing && !needsAttention(extras.auth)
     ? { status: session.kind === "zcode" ? "required" : "signedOut" }

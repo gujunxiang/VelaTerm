@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 use super::{emit, emit_state, handle_turn_end, now_ms, start_waiting_message, verify_native_identity, ChatProcess, ChatRow};
 use crate::agent::chat::acp_protocol::{self as wire, Catalog, Incoming, Mapper};
 use crate::agent::chat::antigravity_protocol::{
-    acp_mode_for_permission, permission_for_acp_mode, tool_row,
+    acp_mode_for_permission, is_transient_upstream_error, permission_for_acp_mode,
+    strip_streamed_401_warning, strip_streamed_transient_warning, tool_row,
+    AUTH_RECOVERY_PROMPT, TRANSIENT_RECOVERY_PROMPT,
 };
 use crate::agent::chat::codex_protocol::CollaborationModePreset;
 use crate::agent::chat::protocol::ChatImage;
@@ -41,6 +43,93 @@ const MAX_SAFE_STOP_CONTINUATIONS: u64 = 32;
 const RETIRE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Wake interval for a parked `Stop` hook checking `.system_generated/messages/` for deliveries.
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Backoff delays when retrying an Antigravity prompt rejected during cold-start model loading.
+fn cold_model_retry_delays() -> &'static [Duration] {
+    #[cfg(not(test))]
+    const DELAYS: &[Duration] = &[
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+        Duration::from_secs(4),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    ];
+    #[cfg(test)]
+    const DELAYS: &[Duration] = &[
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+    ];
+    DELAYS
+}
+
+/// Backoff delays when retrying an Antigravity turn interrupted by a transient upstream API or
+/// transport error (such as HTTP 404/500/503/504 or mid-stream EOF/connection reset).
+fn transient_upstream_retry_delays() -> &'static [Duration] {
+    #[cfg(not(test))]
+    const DELAYS: &[Duration] = &[
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+    ];
+    #[cfg(test)]
+    const DELAYS: &[Duration] = &[
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+    ];
+    DELAYS
+}
+
+#[derive(Default)]
+struct RetryWait {
+    woken: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl RetryWait {
+    fn wake(&self) {
+        let mut woken = self.woken.lock().unwrap();
+        *woken = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_for(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        let mut woken = self.woken.lock().unwrap();
+        while !*woken {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, timed_out) = self.cv.wait_timeout(woken, left).unwrap();
+            woken = next;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ActivePrompt {
+    text: String,
+    images: Vec<ChatImage>,
+    attempts: usize,
+    had_output: bool,
+    had_other_output: bool,
+    sole_assistant_id: Option<String>,
+    chunk_cold_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(in crate::agent::chat::engine) struct Pending401Continuation {
+    text: String,
+    images: Vec<ChatImage>,
+    ensure_user_row: bool,
+    started_at: Option<u64>,
+}
 
 #[derive(Clone)]
 pub(super) enum PendingRequest {
@@ -82,6 +171,12 @@ pub(super) struct AcpState {
     pub(super) images: bool,
     /// Set once `initialize` has answered; before that the view cannot know.
     pub(super) images_known: bool,
+    /// Set once `initialize` has answered, so account operations know the server is listening.
+    pub(in crate::agent::chat::engine) initialized: bool,
+    /// Whether `initialize` advertised `agentCapabilities.auth.logout`.
+    pub(in crate::agent::chat::engine) auth_logout_supported: bool,
+    /// Running `agy acp --login` helper process while Antigravity sign-in is in progress.
+    pub(in crate::agent::chat::engine) login: Option<Arc<Mutex<super::auth::antigravity::AntigravityLogin>>>,
     load_session: bool,
     /// Whether the agent can reopen a conversation without replaying it (`session/resume`).
     resume_session: bool,
@@ -102,8 +197,24 @@ pub(super) struct AcpState {
     pending_journal: Vec<String>,
     /// The collaboration mode saved with the session, applied once the session reports its own.
     pub(super) desired_mode: Option<String>,
+    /// Target ACP mode id while an `acp_set_mode` request is in flight.
+    pending_mode: Option<String>,
+    /// Whether startup model/effort selection is waiting for the startup mode switch to finish.
+    pending_startup_model_sync: bool,
+    /// Whether an async startup `acp_set_model` request is still in flight.
+    pending_model_switch: bool,
+    /// Native session id waiting to finish Antigravity startup once mode/model sync settles.
+    startup_native: Option<String>,
+    /// Set when Antigravity opened before `FetchAvailableModels` populated its model list.
+    awaiting_initial_models: bool,
     /// Reasoning effort waiting for a startup model switch to publish the target model's options.
     pending_effort: Option<String>,
+    /// Active prompt payload kept so Antigravity cold-start model-not-ready errors can retry cleanly.
+    active_prompt: Option<ActivePrompt>,
+    /// True while a cold-start Antigravity prompt is sleeping before re-dispatching.
+    retrying_prompt: bool,
+    /// Wakes a sleeping cold-start retry early on `config_option_update`, cancel, or shutdown.
+    model_retry_wait: Option<Arc<RetryWait>>,
     /// Antigravity background task state read from `.system_generated/`.
     pub(super) tasks: super::antigravity_tasks::State,
     /// Whether an Antigravity `Stop` hook is currently keeping `session/prompt` open while idle.
@@ -118,13 +229,44 @@ pub(super) struct AcpState {
     surfaced_unread: HashSet<String>,
     /// One-shot `schedule` timer keys (`<task_id>:0`) already woken by a parked `Stop` hook.
     woken_schedules: HashSet<String>,
+    /// Credential startup gate held only until this ACP process finishes opening or fails startup.
+    pub(in crate::agent::chat::engine) auth_gate_permit: Option<crate::agent::antigravity::AuthGatePermit>,
+    /// Antigravity credential epoch observed when this ACP process launched.
+    pub(in crate::agent::chat::engine) auth_epoch_at_launch: u64,
+    /// Streamed OAuth 401 warning captured during the active turn before `end_turn` arrives.
+    turn_auth_error: Option<String>,
+    /// Streamed transient upstream warning captured during the active turn before `end_turn` arrives.
+    turn_transient_error: Option<String>,
+    /// Number of automatic transient upstream retries already spent in the current visible turn.
+    transient_retry_attempts: usize,
+    /// Wakes a sleeping transient upstream retry on cancel, new dispatch, or shutdown.
+    transient_retry_wait: Option<Arc<RetryWait>>,
+    /// Assistant row id holding a split streamed transient warning chunk (`"\n⚠ "` + error text).
+    split_transient_row_id: Option<String>,
+    /// Set before restarting for an OAuth 401 so `restore` suppresses the stale 401 chunk during replay.
+    pub(in crate::agent::chat::engine) recovering_401: bool,
+    /// Suppress replayed `⚠ UNAUTHENTICATED (code 401)` chunks while `session/load` rebuilds history.
+    pub(in crate::agent::chat::engine) suppress_replay_401: bool,
+    /// Turn continuation queued to fire immediately once a 401-restarted ACP process finishes opening.
+    pub(in crate::agent::chat::engine) pending_401_continuation: Option<Pending401Continuation>,
     #[cfg(test)]
     stop_execution_nums: Vec<u64>,
 }
 
 impl AcpState {
+    pub(in crate::agent::chat::engine) fn with_antigravity_launch(
+        auth_gate_permit: Option<crate::agent::antigravity::AuthGatePermit>,
+        auth_epoch_at_launch: u64,
+    ) -> Self {
+        Self {
+            auth_gate_permit,
+            auth_epoch_at_launch,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn prompt_active(&self) -> bool {
-        self.prompt.is_some() || !self.steers.is_empty()
+        self.prompt.is_some() || !self.steers.is_empty() || self.retrying_prompt
     }
 }
 
@@ -340,6 +482,7 @@ fn handle_response(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: 
             }
             None => on_open(app, session_id, proc, &result.unwrap_or(Value::Null), kind != Some("acp_session_new")),
         },
+        Some("acp_set_mode") => on_mode_switched(app, session_id, proc, result, error),
         Some("acp_set_model") => on_model_switched(app, session_id, proc, result, error),
         Some("prompt") => on_prompt_end(app, session_id, proc, id, result, error),
         _ => {}
@@ -350,6 +493,8 @@ fn on_initialize(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result
     let capabilities = result.get("agentCapabilities").cloned().unwrap_or(Value::Null);
     let (resume, cwd, images) = {
         let mut state = proc.acp.lock().unwrap();
+        state.initialized = true;
+        state.auth_logout_supported = capabilities.pointer("/auth/logout").is_some_and(|v| !v.is_null());
         state.load_session = capabilities.get("loadSession").and_then(Value::as_bool).unwrap_or(false);
         state.resume_session = capabilities.pointer("/sessionCapabilities/resume").is_some_and(|resume| !resume.is_null());
         let images = capabilities.pointer("/promptCapabilities/image").and_then(Value::as_bool).unwrap_or(false);
@@ -390,6 +535,8 @@ fn on_initialize(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result
 
 /// The session is open: record its identity and catalogue, settle a replay, and start taking turns.
 fn on_open(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: &Value, loaded: bool) {
+    let gate_permit = proc.acp.lock().unwrap().auth_gate_permit.take();
+    drop(gate_permit);
     let native = if loaded {
         proc.acp.lock().unwrap().resume.clone()
     } else {
@@ -401,7 +548,11 @@ fn on_open(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: &Val
         return;
     };
     if !remember_session(app, session_id, proc, &native) { return; }
-    if loaded { finish_replay(proc); }
+    if loaded {
+        finish_replay(proc);
+        // Publish the replayed baseline before `session` wakes a waiting client's first submission.
+        super::flush_timeline_now(app, session_id, proc);
+    }
     let (catalog_snapshot, presets, current) = {
         let mut state = proc.acp.lock().unwrap();
         state.catalog.absorb_session(result);
@@ -411,6 +562,7 @@ fn on_open(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: &Val
         (state.catalog.clone(), presets, current)
     };
     if proc.kind == SessionKind::Antigravity {
+        proc.acp.lock().unwrap().awaiting_initial_models = !catalog_snapshot.model_switchable();
         crate::agent::antigravity_models::remember_acp(app, &catalog_snapshot);
         super::antigravity_tasks::on_open(app, session_id, proc, &native);
     }
@@ -421,7 +573,34 @@ fn on_open(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: &Val
     };
     emit(app, session_id, json!({"type":"settingsChanged","model":proc.model.lock().unwrap().clone(),
         "effort":proc.effort.lock().unwrap().clone(), "images":images}));
-    finish_startup(app, session_id, proc, &native);
+    // Hold Antigravity's ready announcement until startup mode/model switches have written their
+    // final config request, so the first queued prompt cannot race ahead of them on stdin.
+    let defer_startup = proc.kind == SessionKind::Antigravity && {
+        let mut state = proc.acp.lock().unwrap();
+        if state.pending_startup_model_sync || state.pending_model_switch {
+            state.startup_native = Some(native.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !defer_startup {
+        finish_startup(app, session_id, proc, &native);
+    }
+}
+
+fn maybe_finish_deferred_startup(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>) {
+    let ready_native = {
+        let mut state = proc.acp.lock().unwrap();
+        if state.pending_startup_model_sync || state.pending_model_switch {
+            None
+        } else {
+            state.startup_native.take()
+        }
+    };
+    if let Some(native) = ready_native {
+        finish_startup(app, session_id, proc, &native);
+    }
 }
 
 /// Mark the engine ready and then announce the native session.
@@ -430,6 +609,18 @@ fn on_open(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: &Val
 /// earlier — while the replay or the saved selection is still settling — would put that message into the
 /// startup queue, so it would leave the conversation for the pending list and come back once it drained.
 pub(super) fn finish_startup(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, native: &str) {
+    let pending_401 = {
+        let mut state = proc.acp.lock().unwrap();
+        state.suppress_replay_401 = false;
+        state.pending_401_continuation.take()
+    };
+    if let Some(cont) = pending_401 {
+        if resume_after_401_restart(app, session_id, proc, cont) {
+            proc.ready.store(true, Ordering::Relaxed);
+            emit(app, session_id, json!({"type":"session","agentSessionId":native,"model":proc.model.lock().unwrap().clone()}));
+            return;
+        }
+    }
     let opening = !proc.ready.swap(true, Ordering::Relaxed);
     emit(app, session_id, json!({"type":"session","agentSessionId":native,"model":proc.model.lock().unwrap().clone()}));
     if opening {
@@ -507,6 +698,14 @@ fn presets(catalog: &Catalog) -> Vec<CollaborationModePreset> {
     }).collect()
 }
 
+/// Pick the ACP mode that backs Antigravity's Bypass mode when `auto` may be omitted.
+fn antigravity_bypass_acp_mode(modes: &[wire::Choice]) -> &'static str {
+    ["auto", "accept-edits", "default"]
+        .into_iter()
+        .find(|candidate| modes.iter().any(|choice| choice.id == *candidate))
+        .unwrap_or("auto")
+}
+
 /// Bring the opened session to the mode, model and reasoning level saved with this conversation.
 fn apply_saved_selection(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, presets: &[CollaborationModePreset], current: Option<String>) {
     if proc.kind == SessionKind::Antigravity {
@@ -529,16 +728,25 @@ fn apply_saved_selection(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>
         && proc.mode.lock().unwrap().as_str() == "bypassPermissions"
         && desired_mode.as_deref().is_some_and(|mode| !presets.iter().any(|preset| preset.mode == mode))
     {
-        ["auto", "accept-edits", "default"]
-            .into_iter()
-            .find(|candidate| presets.iter().any(|preset| preset.mode == *candidate))
-            .map(str::to_string)
+        let catalog_modes = proc.acp.lock().unwrap().catalog.modes.clone();
+        Some(antigravity_bypass_acp_mode(&catalog_modes).to_string())
     } else {
         desired_mode
     };
     let mut selected = current.clone();
+    let mut mode_switching = false;
     if let Some(mode) = desired_mode.filter(|mode| presets.iter().any(|preset| &preset.mode == mode)) {
-        if Some(&mode) != current.as_ref() && set_mode_request(proc, &mode, false).is_ok() { selected = Some(mode); }
+        if Some(&mode) != current.as_ref() {
+            // Wait for the mode switch to complete before sending model/effort changes so the agent
+            // cannot emit `config_option_update` with the pre-switch mode while both run concurrently.
+            proc.acp.lock().unwrap().pending_startup_model_sync = true;
+            if set_mode_request(proc, &mode, false).is_ok() {
+                selected = Some(mode);
+                mode_switching = true;
+            } else {
+                proc.acp.lock().unwrap().pending_startup_model_sync = false;
+            }
+        }
     }
     *proc.collaboration_mode.lock().unwrap() = selected.clone();
     if proc.kind != SessionKind::Antigravity {
@@ -546,6 +754,26 @@ fn apply_saved_selection(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>
         emit(app, session_id, json!({"type":"collaborationModes","modes":presets,"mode":selected}));
     }
 
+    if mode_switching {
+        let catalog = proc.acp.lock().unwrap().catalog.clone();
+        if catalog.model_switchable() {
+            let invalid_saved = {
+                let saved = proc.model.lock().unwrap();
+                saved.as_deref().is_none_or(|model| !catalog.models.iter().any(|choice| choice.id == model))
+            };
+            if invalid_saved {
+                *proc.model.lock().unwrap() = catalog.model.clone();
+                if !catalog.effort_switchable() {
+                    *proc.effort.lock().unwrap() = None;
+                }
+            }
+        }
+    } else {
+        apply_saved_model_and_effort(proc);
+    }
+}
+
+fn apply_saved_model_and_effort(proc: &Arc<ChatProcess>) {
     let catalog = proc.acp.lock().unwrap().catalog.clone();
     let mut model_switching = false;
     if catalog.model_switchable() {
@@ -556,7 +784,9 @@ fn apply_saved_selection(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>
                 // response before applying the saved effort.
                 let desired_effort = proc.effort.lock().unwrap().clone();
                 if set_model_request(proc, &model, false).is_ok() {
-                    proc.acp.lock().unwrap().pending_effort = desired_effort;
+                    let mut state = proc.acp.lock().unwrap();
+                    state.pending_effort = desired_effort;
+                    state.pending_model_switch = true;
                     model_switching = true;
                 } else {
                     *proc.model.lock().unwrap() = catalog.model.clone();
@@ -578,28 +808,76 @@ fn apply_saved_selection(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>
     }
 }
 
+/// Complete an asynchronous mode switch and resume deferred startup model/effort selection.
+fn on_mode_switched(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: Option<Value>, error: Option<Value>) {
+    let (expected, run_model_sync, fallback_mode, catalog) = {
+        let mut state = proc.acp.lock().unwrap();
+        let expected = state.pending_mode.take();
+        let run_model_sync = std::mem::take(&mut state.pending_startup_model_sync);
+        if error.is_none() {
+            if let Some(options) = result.as_ref().and_then(|res| res.get("configOptions")).and_then(Value::as_array) {
+                state.catalog.absorb_options(options);
+            }
+            if let Some(mode) = expected.as_ref() {
+                state.catalog.mode = Some(mode.clone());
+            }
+        }
+        let fallback_mode = error.as_ref().and_then(|_| state.catalog.mode.clone());
+        (expected, run_model_sync, fallback_mode, state.catalog.clone())
+    };
+    if proc.kind == SessionKind::Antigravity && error.is_none() {
+        crate::agent::antigravity_models::remember_acp(app, &catalog);
+    }
+    if let Some(actual) = fallback_mode {
+        adopt_mode(app, session_id, proc, &actual);
+    } else if let Some(mode) = expected {
+        adopt_mode(app, session_id, proc, &mode);
+    }
+    if run_model_sync {
+        let prev_model = proc.model.lock().unwrap().clone();
+        let prev_effort = proc.effort.lock().unwrap().clone();
+        apply_saved_model_and_effort(proc);
+        let next_model = proc.model.lock().unwrap().clone();
+        let next_effort = proc.effort.lock().unwrap().clone();
+        if next_model != prev_model || next_effort != prev_effort {
+            emit(app, session_id, json!({"type":"settingsChanged","model":next_model,"effort":next_effort}));
+        }
+    }
+    maybe_finish_deferred_startup(app, session_id, proc);
+}
+
 /// Complete a startup model switch after `session/set_config_option` returns the new model's options.
 fn on_model_switched(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, result: Option<Value>, error: Option<Value>) {
     if error.is_some() {
-        let model = {
+        let (model, retry_wait) = {
             let mut state = proc.acp.lock().unwrap();
+            state.pending_model_switch = false;
             state.pending_effort = None;
-            state.catalog.model.clone()
+            (state.catalog.model.clone(), state.model_retry_wait.clone())
         };
         *proc.model.lock().unwrap() = model.clone();
         emit(app, session_id, json!({"type":"settingsChanged","model":model,"effort":proc.effort.lock().unwrap().clone()}));
+        maybe_finish_deferred_startup(app, session_id, proc);
+        if let Some(wait) = retry_wait {
+            wait.wake();
+        }
         return;
     }
     let current_model = proc.model.lock().unwrap().clone();
-    let (catalog, desired_effort) = {
+    let (catalog, desired_effort, retry_wait) = {
         let mut state = proc.acp.lock().unwrap();
+        state.pending_model_switch = false;
+        let pending_mode = state.pending_mode.clone();
         if let Some(options) = result.as_ref().and_then(|res| res.get("configOptions")).and_then(Value::as_array) {
             state.catalog.absorb_options(options);
+            if let Some(expected) = pending_mode {
+                state.catalog.mode = Some(expected);
+            }
         } else if let Some(model) = current_model {
             state.catalog.model = Some(model);
         }
         let desired_effort = state.pending_effort.take();
-        (state.catalog.clone(), desired_effort)
+        (state.catalog.clone(), desired_effort, state.model_retry_wait.clone())
     };
     if proc.kind == SessionKind::Antigravity {
         crate::agent::antigravity_models::remember_acp(app, &catalog);
@@ -621,11 +899,42 @@ fn on_model_switched(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, re
     emit(app, session_id, json!({"type":"models"}));
     emit(app, session_id, json!({"type":"settingsChanged","model":proc.model.lock().unwrap().clone(),
         "effort":proc.effort.lock().unwrap().clone()}));
+    maybe_finish_deferred_startup(app, session_id, proc);
+    if let Some(wait) = retry_wait {
+        wait.wake();
+    }
 }
 
 /// The agent refused to start the conversation. Signing in is the one cause the person can act on, so it
 /// becomes a stable code the view explains; anything else is shown as the agent wrote it.
 fn fail_start(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, error: &Value) {
+    let (gate_permit, had_401_continuation) = {
+        let mut state = proc.acp.lock().unwrap();
+        (state.auth_gate_permit.take(), state.pending_401_continuation.take().is_some())
+    };
+    drop(gate_permit);
+    if had_401_continuation {
+        let mut turn = proc.turn.lock().unwrap();
+        turn.running = false;
+        turn.started_at = None;
+        drop(turn);
+        emit(app, session_id, json!({"type":"turnCompleted"}));
+        emit_state(app, session_id, AgentState::Waiting);
+    }
+    if proc.kind == SessionKind::Antigravity && (wire::auth_required(error) || wire::antigravity_401_error(error)) {
+        let waiting: Vec<_> = proc.turn.lock().unwrap().waiting.drain(..).collect();
+        if !waiting.is_empty() {
+            let ids: Vec<String> = waiting.iter().map(|item| item.id.clone()).collect();
+            let _ = crate::agent::spawn_requests::cancel_queued_many(app, session_id, &ids);
+            super::emit_queue(app, session_id, proc);
+            for item in waiting.into_iter().rev() {
+                emit(app, session_id, json!({"type":"unsent","id":item.id,"text":item.text,"images":item.images}));
+            }
+        }
+        // Keep the initialized ACP process alive so the inline Antigravity account panel can drive sign-in.
+        super::auth::antigravity::require(app, session_id, proc);
+        return;
+    }
     let message = if wire::auth_required(error) {
         format!("agent_sign_in_required:{}", proc.kind.as_str())
     } else if wire::api_key_missing(error) {
@@ -650,32 +959,63 @@ fn handle_update(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, update
         }
         "current_mode_update" => {
             if let Some(mode) = update.get("currentModeId").and_then(Value::as_str) {
-                proc.acp.lock().unwrap().catalog.mode = Some(mode.to_string());
-                adopt_mode(app, session_id, proc, mode);
+                let stale = {
+                    let mut state = proc.acp.lock().unwrap();
+                    if state.pending_mode.as_deref().is_some_and(|expected| expected != mode) {
+                        true
+                    } else {
+                        state.catalog.mode = Some(mode.to_string());
+                        state.desired_mode.as_deref().is_some_and(|desired| desired != mode)
+                    }
+                };
+                if !stale {
+                    adopt_mode(app, session_id, proc, mode);
+                }
             }
             return;
         }
         "config_option_update" => {
             let options = update.get("configOptions").and_then(Value::as_array).cloned().unwrap_or_default();
-            let (changed_models, changed_modes, catalog, mode, model, effort, switching) = {
+            let (changed_models, changed_modes, catalog, mode, model, effort, deferring_model, switching, initial_models_arrived, retry_wait) = {
                 let mut state = proc.acp.lock().unwrap();
                 let prev_models = state.catalog.models.clone();
                 let prev_efforts = state.catalog.efforts.clone();
                 let prev_model_efforts = state.catalog.model_efforts.clone();
                 let prev_modes = state.catalog.modes.clone();
-                state.catalog.absorb_options(&options);
+                let saw_mode = state.catalog.absorb_options(&options);
+                let mut adopt = if saw_mode { state.catalog.mode.clone() } else { None };
+                if let Some(expected) = state.pending_mode.as_deref() {
+                    if state.catalog.mode.as_deref() != Some(expected) {
+                        adopt = None;
+                    }
+                }
+                if state.desired_mode.as_deref().is_some_and(|desired| Some(desired) != state.catalog.mode.as_deref()) {
+                    adopt = None;
+                }
                 let changed_models = state.catalog.models != prev_models
                     || state.catalog.efforts != prev_efforts
                     || state.catalog.model_efforts != prev_model_efforts;
                 let changed_modes = state.catalog.modes != prev_modes;
+                let initial_models_arrived = proc.kind == SessionKind::Antigravity
+                    && state.awaiting_initial_models
+                    && state.catalog.model_switchable();
+                if initial_models_arrived {
+                    state.awaiting_initial_models = false;
+                }
                 (
                     changed_models,
                     changed_modes,
                     state.catalog.clone(),
-                    state.catalog.mode.clone(),
+                    adopt,
                     state.catalog.model.clone(),
                     state.catalog.effort.clone(),
-                    state.pending_effort.is_some(),
+                    state.pending_startup_model_sync || initial_models_arrived,
+                    state.pending_effort.is_some()
+                        || state.pending_model_switch
+                        || state.pending_startup_model_sync
+                        || initial_models_arrived,
+                    initial_models_arrived,
+                    state.model_retry_wait.clone(),
                 )
             };
             if proc.kind == SessionKind::Antigravity {
@@ -688,13 +1028,26 @@ fn handle_update(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, update
                 emit(app, session_id, json!({"type":"collaborationModes","modes":next_presets,
                     "mode":proc.collaboration_mode.lock().unwrap().clone()}));
             }
-            if catalog.model_switchable() && model.is_some() { *proc.model.lock().unwrap() = model; }
-            // Wait for `on_model_switched` while a startup model switch's effort is still pending.
-            if !switching {
-                if catalog.effort_switchable() {
-                    if effort.is_some() { *proc.effort.lock().unwrap() = effort; }
-                } else if catalog.model_switchable() {
-                    *proc.effort.lock().unwrap() = None;
+            if initial_models_arrived && !proc.acp.lock().unwrap().pending_startup_model_sync {
+                // `session/new` or `session/resume` returned before `FetchAvailableModels` finished;
+                // apply the conversation's saved model and effort now instead of keeping the default.
+                apply_saved_model_and_effort(proc);
+            } else {
+                if !deferring_model && catalog.model_switchable() && model.is_some() { *proc.model.lock().unwrap() = model; }
+                // Wait for `on_model_switched` while a startup model switch's effort is still pending.
+                if !switching {
+                    if catalog.effort_switchable() {
+                        if effort.is_some() { *proc.effort.lock().unwrap() = effort; }
+                    } else if catalog.model_switchable() {
+                        *proc.effort.lock().unwrap() = None;
+                    }
+                }
+            }
+            if (initial_models_arrived || (changed_models && catalog.model_switchable()))
+                && !proc.acp.lock().unwrap().pending_model_switch
+            {
+                if let Some(wait) = retry_wait {
+                    wait.wake();
                 }
             }
             if changed_models {
@@ -731,19 +1084,149 @@ fn handle_update(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, update
         _ => {}
     }
     let mut state = proc.acp.lock().unwrap();
+    if proc.kind == SessionKind::Antigravity {
+        if kind == "agent_message_chunk" {
+            if let Some(text) = wire::update_text(update) {
+                if let Some(err_msg) = strip_streamed_401_warning(&text) {
+                    if state.loading.is_some() {
+                        let settled = state.mapper.finish();
+                        let suppress = state.suppress_replay_401;
+                        if let Some(replay) = state.loading.as_mut() {
+                            if let Some(row) = settled {
+                                replay.place(row);
+                            }
+                            if !suppress {
+                                let id = format!("e-acp-replay-{}", replay.rows.len());
+                                replay.place(ChatRow::Error { id, message: err_msg });
+                            }
+                        }
+                        return;
+                    }
+                    state.turn_auth_error = Some(err_msg);
+                    return;
+                }
+                if let Some(err_msg) = strip_streamed_transient_warning(&text) {
+                    if state.loading.is_some() {
+                        let settled = state.mapper.finish();
+                        if let Some(replay) = state.loading.as_mut() {
+                            if let Some(row) = settled {
+                                replay.place(row);
+                            }
+                            let id = format!("e-acp-replay-{}", replay.rows.len());
+                            replay.place(ChatRow::Error { id, message: err_msg });
+                        }
+                        return;
+                    }
+                    state.turn_transient_error = Some(err_msg);
+                    return;
+                }
+            }
+        } else if kind == "user_message_chunk" && state.loading.is_some() {
+            if let Some(text) = wire::update_text(update) {
+                let trimmed = text.trim();
+                if trimmed == AUTH_RECOVERY_PROMPT || trimmed == TRANSIENT_RECOVERY_PROMPT {
+                    if let Some(row) = state.mapper.finish() {
+                        if let Some(replay) = state.loading.as_mut() {
+                            replay.place(row);
+                        }
+                    }
+                    if let Some(replay) = state.loading.as_mut() {
+                        let pop_err = if trimmed == AUTH_RECOVERY_PROMPT {
+                            replay.rows.last().is_some_and(|r| {
+                                matches!(r, ChatRow::Error { message, .. } if crate::agent::chat::antigravity_protocol::is_oauth_401_error(message))
+                            })
+                        } else {
+                            replay.rows.last().is_some_and(|r| {
+                                matches!(r, ChatRow::Error { message, .. } if is_transient_upstream_error(message))
+                            })
+                        };
+                        if pop_err {
+                            replay.rows.pop();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
     let rows = state.mapper.update(update);
     if let Some(replay) = state.loading.as_mut() {
         replay.updates.push((update.clone(), rows.first().map(|row| row.id().to_string())));
         for row in rows { replay.place(row); }
         return;
     }
+    let mut suppress_rows = false;
+    let mut retract_row_id = None;
+    if !rows.is_empty() {
+        let mut matched_split_transient = false;
+        if proc.kind == SessionKind::Antigravity && rows.len() == 1 {
+            if let ChatRow::Assistant { id, text, .. } = &rows[0] {
+                if let Some(msg) = strip_streamed_transient_warning(text) {
+                    state.turn_transient_error = Some(msg);
+                    state.split_transient_row_id = Some(id.clone());
+                    suppress_rows = true;
+                    retract_row_id = Some(id.clone());
+                    matched_split_transient = true;
+                } else if state.split_transient_row_id.as_deref() == Some(id.as_str()) {
+                    state.split_transient_row_id = None;
+                    state.turn_transient_error = None;
+                }
+            }
+        }
+        if !matched_split_transient && state.turn_transient_error.is_some() {
+            state.turn_transient_error = None;
+            state.split_transient_row_id = None;
+        }
+        if !matched_split_transient {
+            if let Some(active) = state.active_prompt.as_mut() {
+                if proc.kind == SessionKind::Antigravity
+                    && !active.had_other_output
+                    && rows.len() == 1
+                {
+                    if let ChatRow::Assistant { id, text, .. } = &rows[0] {
+                        if active.sole_assistant_id.as_deref().is_none_or(|prev| prev == id) {
+                            let previously_streamed = active.sole_assistant_id.as_deref() == Some(id.as_str())
+                                && active.chunk_cold_error.is_none();
+                            active.sole_assistant_id = Some(id.clone());
+                            if let Some(msg) = wire::antigravity_cold_model_chunk_error(text) {
+                                active.chunk_cold_error = Some(msg);
+                                active.had_output = false;
+                                suppress_rows = true;
+                                if previously_streamed {
+                                    retract_row_id = Some(id.clone());
+                                }
+                            } else {
+                                active.chunk_cold_error = None;
+                                active.had_output = true;
+                            }
+                        } else {
+                            active.had_other_output = true;
+                            active.had_output = true;
+                            active.chunk_cold_error = None;
+                        }
+                    } else {
+                        active.had_other_output = true;
+                        active.had_output = true;
+                        active.chunk_cold_error = None;
+                    }
+                } else {
+                    active.had_other_output = true;
+                    active.had_output = true;
+                    active.chunk_cold_error = None;
+                }
+            }
+        }
+    }
     if state.journal.is_some() {
         state.pending_journal.push(wire::journal_line(update, now_ms() as i64));
         if state.pending_journal.len() >= JOURNAL_BATCH { flush_journal_locked(&mut state); }
     }
     drop(state);
-    let model = proc.model.lock().unwrap().as_deref().map(|model| wire::reply_model(proc.kind, model));
-    {
+    if let Some(row_id) = retract_row_id {
+        proc.timeline.lock().unwrap().remove_row(&row_id);
+    }
+    if !suppress_rows {
+        let model = proc.model.lock().unwrap().as_deref().map(|model| wire::reply_model(proc.kind, model));
         let mut timeline = proc.timeline.lock().unwrap();
         for mut row in rows {
             // The first chunk dates the reply; later chunks keep that time.
@@ -771,7 +1254,15 @@ fn adopt_mode(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, mode: &st
     }
     if proc.kind == SessionKind::Antigravity {
         let current_perm = proc.mode.lock().unwrap().clone();
-        let next_perm = permission_for_acp_mode(mode, &current_perm);
+        let bypass_backing = {
+            let state = proc.acp.lock().unwrap();
+            antigravity_bypass_acp_mode(&state.catalog.modes)
+        };
+        let next_perm = if current_perm == "bypassPermissions" && mode == bypass_backing {
+            "bypassPermissions"
+        } else {
+            permission_for_acp_mode(mode, &current_perm)
+        };
         if next_perm != current_perm {
             *proc.mode.lock().unwrap() = next_perm.to_string();
             let stored = if next_perm == "bypassPermissions" { "skip" } else { next_perm };
@@ -1067,6 +1558,9 @@ fn on_prompt_end(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: &s
         let turn = proc.turn.lock().unwrap();
         (turn.interrupted, turn.started_at)
     };
+    let mut cold_retry = None;
+    let mut transient_retry = None;
+    let mut suppressed_chunk_error = None;
     let settled_while_parked = {
         let mut state = proc.acp.lock().unwrap();
         // A response can belong to the first prompt or to one sent into the running turn. Anything else is
@@ -1084,6 +1578,127 @@ fn on_prompt_end(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: &s
         let parked_flag = state.parked_idle;
         let was_settled_while_parked = state.settled_while_parked;
         state.parked_idle = false;
+        // Antigravity can answer `session/resume` or `session/new` before `FetchAvailableModels`
+        // finishes populating its in-memory model map, rejecting the first `session/prompt` with
+        // `failed to construct executor: unknown model key MODEL_PLACEHOLDER_...` or `plan model
+        // not specified` — delivered either as a JSON-RPC error or as a `⚠ ...` assistant chunk
+        // followed by `stopReason: "end_turn"`. Retry transparently while keeping the turn active.
+        if proc.kind == SessionKind::Antigravity
+            && !canceled
+            && !was_settled_while_parked
+            && state.steers.is_empty()
+            && state.requests.is_empty()
+            && proc.alive.load(Ordering::Relaxed)
+            && !proc.released.load(Ordering::Relaxed)
+        {
+            let cold_error = error
+                .as_ref()
+                .filter(|err| wire::antigravity_model_not_ready(err))
+                .map(|err| (wire::error_text(err), wire::antigravity_plan_model_missing(err)))
+                .or_else(|| {
+                    state.active_prompt.as_ref().and_then(|active| {
+                        (!active.had_output)
+                            .then(|| active.chunk_cold_error.clone())
+                            .flatten()
+                            .map(|msg| {
+                                let missing = wire::antigravity_plan_model_missing_text(&msg);
+                                (msg, missing)
+                            })
+                    })
+                });
+            if let Some((reason, plan_model_missing)) = cold_error {
+                let delays = cold_model_retry_delays();
+                if let Some(active) = state.active_prompt.as_mut() {
+                    if !active.had_output && active.attempts < delays.len() {
+                        let delay = delays[active.attempts];
+                        active.attempts += 1;
+                        active.had_other_output = false;
+                        active.sole_assistant_id = None;
+                        active.chunk_cold_error = None;
+                        let attempt = active.attempts;
+                        let payload = (active.text.clone(), active.images.clone());
+                        let wait = Arc::new(RetryWait::default());
+                        if let Some(prev) = state.model_retry_wait.replace(wait.clone()) {
+                            prev.wake();
+                        }
+                        state.retrying_prompt = true;
+                        let _ = state.mapper.finish();
+                        cold_retry = Some((
+                            attempt,
+                            delay,
+                            payload.0,
+                            payload.1,
+                            wait,
+                            plan_model_missing,
+                            reason,
+                        ));
+                    }
+                }
+            }
+        }
+        // Antigravity can also abort mid-turn on a transient Google CloudCode error (e.g. HTTP 404
+        // `Requested entity was not found`, 500, 503, 504, or stream EOF/connection reset), emitting
+        // a `⚠ ...` assistant chunk followed by `stopReason: "end_turn"`. Retry on the same process
+        // with backoff so the turn resumes seamlessly without requiring the user to type "continue".
+        if cold_retry.is_none()
+            && proc.kind == SessionKind::Antigravity
+            && !canceled
+            && !was_settled_while_parked
+            && state.steers.is_empty()
+            && state.requests.is_empty()
+            && state.turn_auth_error.is_none()
+            && proc.alive.load(Ordering::Relaxed)
+            && !proc.released.load(Ordering::Relaxed)
+        {
+            let transient_error = error
+                .as_ref()
+                .filter(|err| wire::antigravity_transient_error(err))
+                .map(|err| (wire::error_text(err), true))
+                .or_else(|| state.turn_transient_error.clone().map(|msg| (msg, false)));
+            if let Some((reason, rpc_rejected_before_record)) = transient_error {
+                let delays = transient_upstream_retry_delays();
+                if state.transient_retry_attempts < delays.len() {
+                    let delay = delays[state.transient_retry_attempts];
+                    state.transient_retry_attempts += 1;
+                    let attempt = state.transient_retry_attempts;
+                    state.turn_transient_error = None;
+                    let split_row_id = state.split_transient_row_id.take();
+                    let (retry_text, retry_images) = if rpc_rejected_before_record {
+                        state
+                            .active_prompt
+                            .as_ref()
+                            .filter(|active| !active.had_output)
+                            .map(|active| (active.text.clone(), active.images.clone()))
+                            .unwrap_or_else(|| (TRANSIENT_RECOVERY_PROMPT.to_string(), Vec::new()))
+                    } else {
+                        (TRANSIENT_RECOVERY_PROMPT.to_string(), Vec::new())
+                    };
+                    let pre_rows: Vec<ChatRow> = state
+                        .mapper
+                        .finish()
+                        .into_iter()
+                        .filter(|row| split_row_id.as_deref() != Some(row.id()))
+                        .collect();
+                    let wait = Arc::new(RetryWait::default());
+                    if let Some(prev) = state.transient_retry_wait.replace(wait.clone()) {
+                        prev.wake();
+                    }
+                    state.retrying_prompt = true;
+                    transient_retry = Some((
+                        attempt,
+                        delay,
+                        retry_text,
+                        retry_images,
+                        wait,
+                        reason,
+                        pre_rows,
+                    ));
+                }
+            }
+        }
+    if cold_retry.is_some() || transient_retry.is_some() {
+        (false, None, None, None)
+    } else {
         // Antigravity answers the first prompt as soon as a steer is sent, while the turn keeps streaming.
         // Wait for every prompt that was sent into the turn before ending it. A cancellation or error is
         // terminal, so the remaining prompts are dropped instead of holding the turn open forever.
@@ -1096,9 +1711,35 @@ fn on_prompt_end(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: &s
             }
             return;
         }
+        let finished_prompt = state.active_prompt.take();
+        let saved_prompt_for_401 = finished_prompt.as_ref().map(|p| (p.text.clone(), p.images.clone()));
+        let streamed_auth_error = state.turn_auth_error.take();
+        let streamed_transient_error = state.turn_transient_error.take();
+        let split_transient_row_id = state.split_transient_row_id.take();
+        state.transient_retry_attempts = 0;
+        let suppressed_row_id = finished_prompt.as_ref().and_then(|active| {
+            active.chunk_cold_error.as_ref().and_then(|_| active.sole_assistant_id.clone())
+        });
+        suppressed_chunk_error = finished_prompt.and_then(|active| active.chunk_cold_error);
+        state.retrying_prompt = false;
+        if let Some(wait) = state.model_retry_wait.take() {
+            wait.wake();
+        }
+        if let Some(wait) = state.transient_retry_wait.take() {
+            wait.wake();
+        }
         state.settled_while_parked = false;
         let stop_park = state.stop_park.take();
-        let rows: Vec<ChatRow> = state.mapper.finish().into_iter().chain(state.mapper.settle_running(canceled)).collect();
+        let rows: Vec<ChatRow> = state
+            .mapper
+            .finish()
+            .into_iter()
+            .filter(|row| {
+                suppressed_row_id.as_deref() != Some(row.id())
+                    && split_transient_row_id.as_deref() != Some(row.id())
+            })
+            .chain(state.mapper.settle_running(canceled))
+            .collect();
         if !was_settled_while_parked {
             if let (Some(started_at), true) = (started_at, state.journal.is_some()) {
                 let now = now_ms();
@@ -1112,12 +1753,78 @@ fn on_prompt_end(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: &s
         }
         let mut timeline = proc.timeline.lock().unwrap();
         for row in rows { timeline.upsert(row); }
-        was_settled_while_parked
+        (was_settled_while_parked, streamed_auth_error, streamed_transient_error, saved_prompt_for_401)
+        }
     };
+    if let Some((attempt, delay, text, images, wait, plan_model_missing, reason)) = cold_retry {
+        crate::diagnostics::record("WARN", "agent_chat", json!({
+            "sessionId": session_id,
+            "event": "antigravity_cold_model_retry",
+            "attempt": attempt,
+            "delayMs": delay.as_millis() as u64,
+            "planModelMissing": plan_model_missing,
+            "reason": reason,
+        }));
+        spawn_cold_model_retry(app.clone(), session_id.to_string(), proc.clone(), text, images, delay, wait, plan_model_missing);
+        return;
+    }
+    if let Some((attempt, delay, text, images, wait, reason, pre_rows)) = transient_retry {
+        if !pre_rows.is_empty() {
+            let mut timeline = proc.timeline.lock().unwrap();
+            for row in pre_rows { timeline.upsert(row); }
+        }
+        crate::diagnostics::record("WARN", "agent_chat", json!({
+            "sessionId": session_id,
+            "event": "antigravity_transient_retry",
+            "attempt": attempt,
+            "delayMs": delay.as_millis() as u64,
+            "reason": reason,
+        }));
+        spawn_transient_retry(app.clone(), session_id.to_string(), proc.clone(), text, images, delay, wait);
+        return;
+    }
+    let (settled_while_parked, streamed_auth_error, streamed_transient_error, saved_prompt_for_401) = settled_while_parked;
     cancel_pending(app, session_id, proc);
+    if proc.kind == SessionKind::Antigravity && !canceled {
+        let auth_401 = streamed_auth_error
+            .as_deref()
+            .map(|msg| (msg.to_string(), false))
+            .or_else(|| {
+                error
+                    .as_ref()
+                    .filter(|err| wire::antigravity_401_error(err))
+                    .map(|err| (wire::error_text(err), true))
+            });
+        if let Some((reason, rpc_rejected_before_record)) = auth_401 {
+            if trigger_antigravity_401_recovery(
+                app,
+                session_id,
+                proc,
+                &reason,
+                saved_prompt_for_401,
+                rpc_rejected_before_record,
+                started_at,
+            ) {
+                return;
+            }
+            let turn_num = proc.acp.lock().unwrap().mapper.turn();
+            proc.timeline.lock().unwrap().upsert(ChatRow::Error {
+                id: format!("e-acp-{turn_num}"),
+                message: reason,
+            });
+            super::antigravity_tasks::before_turn_end(app, session_id, proc);
+            handle_turn_end(app, session_id, proc, "success", None);
+            evict_or_require_auth_after_401(app.clone(), session_id.to_string(), proc.clone());
+            return;
+        }
+    }
     let failure = match &error {
         Some(error) if wire::auth_required(error) => {
-            emit(app, session_id, json!({"type":"error","message":format!("agent_sign_in_required:{}", proc.kind.as_str())}));
+            if proc.kind == SessionKind::Antigravity {
+                super::auth::antigravity::require(app, session_id, proc);
+            } else {
+                emit(app, session_id, json!({"type":"error","message":format!("agent_sign_in_required:{}", proc.kind.as_str())}));
+            }
             Some(wire::error_text(error))
         }
         // The turn never reached the model; the view explains where the key goes instead of repeating the
@@ -1129,9 +1836,15 @@ fn on_prompt_end(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: &s
         Some(error) => Some(wire::error_text(error)),
         None => {
             let reason = result.as_ref().and_then(|result| result.get("stopReason")).and_then(Value::as_str).unwrap_or("end_turn");
-            wire::stop_reason_error(reason).map(str::to_string)
+            wire::stop_reason_error(reason)
+                .map(str::to_string)
+                .or(suppressed_chunk_error)
+                .or(streamed_transient_error)
         }
     };
+    if error.is_none() && failure.is_none() {
+        super::auth::turn_succeeded(app, session_id, proc);
+    }
     if let Some(message) = failure.as_deref().filter(|_| !canceled) {
         let turn = proc.acp.lock().unwrap().mapper.turn();
         proc.timeline.lock().unwrap().upsert(ChatRow::Error { id: format!("e-acp-{turn}"), message: message.to_string() });
@@ -1155,6 +1868,207 @@ fn on_prompt_end(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>, id: &s
         // it persisted beside its recording and let a placeholder or adopted name follow it.
         crate::agent::server::sync_grok_title_from_disk(app, session_id);
     }
+}
+
+/// Retry an Antigravity prompt after a short backoff (or immediately once `config_option_update`
+/// publishes the model list) without duplicating the user row or ending the turn.
+#[allow(clippy::too_many_arguments)]
+fn spawn_cold_model_retry(
+    app: AppCtx,
+    session_id: String,
+    proc: Arc<ChatProcess>,
+    text: String,
+    images: Vec<ChatImage>,
+    delay: Duration,
+    wait: Arc<RetryWait>,
+    plan_model_missing: bool,
+) {
+    std::thread::spawn(move || {
+        wait.wait_for(delay);
+        if !proc.alive.load(Ordering::Relaxed) || proc.released.load(Ordering::Relaxed) {
+            return;
+        }
+        let still_retrying = {
+            let state = proc.acp.lock().unwrap();
+            state.retrying_prompt
+                && state.model_retry_wait.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &wait))
+        };
+        if !still_retrying {
+            return;
+        }
+        if plan_model_missing {
+            try_sync_antigravity_plan_model(&app, &session_id, &proc);
+        }
+        let Some(native) = proc.agent_session_id.lock().unwrap().clone() else {
+            return;
+        };
+        // Follow the established `turn -> acp` lock order used by `interrupt_locked`.
+        let next_id = {
+            let turn = proc.turn.lock().unwrap();
+            if !turn.running || turn.interrupted || !proc.alive.load(Ordering::Relaxed) || proc.released.load(Ordering::Relaxed) {
+                let mut state = proc.acp.lock().unwrap();
+                if state.model_retry_wait.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &wait)) {
+                    state.retrying_prompt = false;
+                    state.model_retry_wait = None;
+                    state.active_prompt = None;
+                }
+                return;
+            }
+            let mut state = proc.acp.lock().unwrap();
+            if !state.retrying_prompt
+                || !state.model_retry_wait.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &wait))
+            {
+                return;
+            }
+            let id = proc.request_id("prompt");
+            state.retrying_prompt = false;
+            state.model_retry_wait = None;
+            state.prompt = Some(id.clone());
+            id
+        };
+        if let Err(error) = proc.write(&wire::prompt(&next_id, &native, &text, &images)) {
+            proc.pending.lock().unwrap().remove(&next_id);
+            let turn_num = {
+                let mut state = proc.acp.lock().unwrap();
+                if state.prompt.as_deref() == Some(next_id.as_str()) {
+                    state.prompt = None;
+                }
+                state.active_prompt = None;
+                state.mapper.turn()
+            };
+            proc.timeline.lock().unwrap().upsert(ChatRow::Error {
+                id: format!("e-acp-{turn_num}"),
+                message: error,
+            });
+            handle_turn_end(&app, &session_id, &proc, "success", None);
+        }
+    });
+}
+
+/// Retry an Antigravity turn interrupted by a transient upstream API or transport error after a
+/// short backoff without duplicating the user row or ending the visible turn.
+fn spawn_transient_retry(
+    app: AppCtx,
+    session_id: String,
+    proc: Arc<ChatProcess>,
+    text: String,
+    images: Vec<ChatImage>,
+    delay: Duration,
+    wait: Arc<RetryWait>,
+) {
+    std::thread::spawn(move || {
+        wait.wait_for(delay);
+        if !proc.alive.load(Ordering::Relaxed) || proc.released.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(native) = proc.agent_session_id.lock().unwrap().clone() else {
+            return;
+        };
+        // Follow the established `turn -> acp` lock order used by `interrupt_locked`.
+        let next_id = {
+            let turn = proc.turn.lock().unwrap();
+            if !turn.running
+                || turn.interrupted
+                || !proc.alive.load(Ordering::Relaxed)
+                || proc.released.load(Ordering::Relaxed)
+            {
+                let mut state = proc.acp.lock().unwrap();
+                if state.transient_retry_wait.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &wait)) {
+                    state.retrying_prompt = false;
+                    state.transient_retry_wait = None;
+                    state.active_prompt = None;
+                    state.transient_retry_attempts = 0;
+                    state.turn_transient_error = None;
+                    state.split_transient_row_id = None;
+                }
+                return;
+            }
+            let mut state = proc.acp.lock().unwrap();
+            if !state.retrying_prompt
+                || !state.transient_retry_wait.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &wait))
+            {
+                return;
+            }
+            let id = proc.request_id("prompt");
+            state.retrying_prompt = false;
+            state.transient_retry_wait = None;
+            state.turn_transient_error = None;
+            state.split_transient_row_id = None;
+            state.mapper.begin_turn();
+            state.prompt = Some(id.clone());
+            id
+        };
+        if let Err(error) = proc.write(&wire::prompt(&next_id, &native, &text, &images)) {
+            proc.pending.lock().unwrap().remove(&next_id);
+            let turn_num = {
+                let mut state = proc.acp.lock().unwrap();
+                if state.prompt.as_deref() == Some(next_id.as_str()) {
+                    state.prompt = None;
+                }
+                state.active_prompt = None;
+                state.transient_retry_attempts = 0;
+                state.mapper.turn()
+            };
+            proc.timeline.lock().unwrap().upsert(ChatRow::Error {
+                id: format!("e-acp-{turn_num}"),
+                message: error,
+            });
+            handle_turn_end(&app, &session_id, &proc, "success", None);
+        }
+    });
+}
+
+/// If a cold-started Antigravity session failed with `plan model not specified`, try pushing the
+/// conversation's saved model (or an available default model) over `session/set_config_option`
+/// before retrying the prompt.
+fn try_sync_antigravity_plan_model(app: &AppCtx, session_id: &str, proc: &Arc<ChatProcess>) {
+    let saved_model = proc.model.lock().unwrap().clone();
+    let Some(native) = proc.agent_session_id.lock().unwrap().clone() else { return; };
+    let (option, catalog_fallback) = {
+        let state = proc.acp.lock().unwrap();
+        let option = state.catalog.model_option.clone().unwrap_or_else(|| "model".to_string());
+        let fallback = state
+            .catalog
+            .model
+            .clone()
+            .or_else(|| state.catalog.models.first().map(|choice| choice.id.clone()));
+        (option, fallback)
+    };
+    let model = saved_model
+        .clone()
+        .or(catalog_fallback)
+        .or_else(|| crate::agent::antigravity_models::cached(app).into_iter().next().map(|m| m.id));
+    let Some(model) = model else { return; };
+    let Ok(result) = proc.request_and_wait("acp_set_model", |id| {
+        wire::set_config_option(id, &native, &option, &model)
+    }) else {
+        return;
+    };
+    let catalog = {
+        let mut state = proc.acp.lock().unwrap();
+        state.awaiting_initial_models = false;
+        state.catalog.model = Some(model);
+        if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
+            state.catalog.absorb_options(options);
+        }
+        state.catalog.clone()
+    };
+    if saved_model.is_none() {
+        *proc.model.lock().unwrap() = catalog.model.clone();
+    }
+    crate::agent::antigravity_models::remember_acp(app, &catalog);
+    if catalog.effort_switchable() {
+        let desired_effort = proc.effort.lock().unwrap().clone();
+        if let Some(eff) = desired_effort.filter(|eff| {
+            catalog.effort.as_deref() != Some(eff.as_str())
+                && catalog.efforts.iter().any(|c| &c.id == eff)
+        }) {
+            let _ = set_effort_request(proc, &eff, true);
+        }
+    }
+    emit(app, session_id, json!({"type":"models"}));
+    emit(app, session_id, json!({"type":"settingsChanged","model":proc.model.lock().unwrap().clone(),
+        "effort":proc.effort.lock().unwrap().clone()}));
 }
 
 /// Release any parked Antigravity `Stop` hook immediately so the underlying process can finish or exit.
@@ -1471,21 +2385,245 @@ pub(super) fn has_active_prompt(proc: &ChatProcess) -> bool {
     proc.acp.lock().unwrap().prompt_active()
 }
 
+pub(super) fn has_background_activity(proc: &Arc<ChatProcess>) -> bool {
+    super::antigravity_tasks::has_background_activity(proc)
+}
+
+/// Handle a headless reactive Antigravity wakeup that wrote an OAuth 401 `ERROR_MESSAGE` to transcript.
+pub(super) fn handle_reactive_401(
+    app: &AppCtx,
+    session_id: &str,
+    proc: &Arc<ChatProcess>,
+    step_index: Option<u64>,
+    message: &str,
+) {
+    let started_at = proc.turn.lock().unwrap().started_at;
+    if trigger_antigravity_401_recovery(app, session_id, proc, message, None, false, started_at) {
+        return;
+    }
+    let id = step_index
+        .map(crate::agent::chat::antigravity_protocol::step_id)
+        .unwrap_or_else(|| format!("e-acp-{}", proc.acp.lock().unwrap().mapper.turn()));
+    proc.timeline.lock().unwrap().upsert(ChatRow::Error {
+        id,
+        message: message.to_string(),
+    });
+    handle_turn_end(app, session_id, proc, "success", None);
+    evict_or_require_auth_after_401(app.clone(), session_id.to_string(), proc.clone());
+}
+
+/// Dispatch the continuation saved across an automatic Antigravity 401 process restart.
+fn resume_after_401_restart(
+    app: &AppCtx,
+    session_id: &str,
+    proc: &Arc<ChatProcess>,
+    cont: Pending401Continuation,
+) -> bool {
+    if cont.ensure_user_row {
+        let mut timeline = proc.timeline.lock().unwrap();
+        let already_present = timeline.rows.last().is_some_and(|row| {
+            matches!(row, ChatRow::User { text, .. } if text == &cont.text)
+        });
+        if !already_present {
+            let id = format!("u-401-{}", now_ms());
+            timeline.upsert(super::user_row(
+                id,
+                &cont.text,
+                cont.images.clone(),
+                Some(now_ms() as i64),
+            ));
+        }
+    }
+    let started_at = {
+        let mut turn = proc.turn.lock().unwrap();
+        if turn.interrupted {
+            return false;
+        }
+        turn.running = true;
+        turn.interrupted = false;
+        let ts = cont.started_at.unwrap_or_else(now_ms);
+        turn.started_at = Some(ts);
+        ts
+    };
+    emit(app, session_id, json!({"type":"turnStarted","startedAt":started_at}));
+    emit_state(app, session_id, AgentState::Working);
+    if let Err(error) = dispatch(proc, &cont.text, &cont.images) {
+        let turn_num = proc.acp.lock().unwrap().mapper.turn();
+        proc.timeline.lock().unwrap().upsert(ChatRow::Error {
+            id: format!("e-acp-{turn_num}"),
+            message: error,
+        });
+        handle_turn_end(app, session_id, proc, "success", None);
+        return true;
+    }
+    super::antigravity_tasks::ensure_poller(app, session_id, proc);
+    true
+}
+
+/// Claim a one-shot automatic process restart to recover an Antigravity turn interrupted by HTTP 401.
+fn trigger_antigravity_401_recovery(
+    app: &AppCtx,
+    session_id: &str,
+    proc: &Arc<ChatProcess>,
+    reason: &str,
+    saved_prompt: Option<(String, Vec<ChatImage>)>,
+    rpc_rejected_before_record: bool,
+    started_at: Option<u64>,
+) -> bool {
+    let Some(cancel_token) = app.chat().claim_antigravity_401_recovery(session_id) else {
+        return false;
+    };
+    let continuation = match saved_prompt.filter(|_| rpc_rejected_before_record) {
+        Some((text, images)) => Pending401Continuation {
+            text,
+            images,
+            ensure_user_row: true,
+            started_at,
+        },
+        None => Pending401Continuation {
+            text: AUTH_RECOVERY_PROMPT.to_string(),
+            images: Vec::new(),
+            ensure_user_row: false,
+            started_at,
+        },
+    };
+    crate::diagnostics::record("WARN", "agent_chat", json!({
+        "sessionId": session_id,
+        "event": "antigravity_401_auto_recovery",
+        "rpcRejected": rpc_rejected_before_record,
+        "reason": reason,
+    }));
+    let (app, session_id, proc, reason_owned) = (
+        app.clone(),
+        session_id.to_string(),
+        proc.clone(),
+        reason.to_string(),
+    );
+    std::thread::spawn(move || {
+        crate::agent::antigravity::bump_auth_epoch();
+        crate::agent::antigravity::invalidate_readiness_cache();
+        if cancel_token.load(Ordering::Relaxed) {
+            return;
+        }
+        let (model, effort) = {
+            let _action = proc.action.lock().unwrap();
+            let _callbacks = proc.callbacks.read().unwrap();
+            if !app.chat().owns_process(&session_id, &proc)
+                || cancel_token.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            let model = proc.model.lock().unwrap().clone();
+            let effort = proc.effort.lock().unwrap().clone();
+            {
+                let mut state = proc.acp.lock().unwrap();
+                state.recovering_401 = true;
+                state.pending_401_continuation = Some(continuation);
+            }
+            proc.auth_restart.store(true, Ordering::Relaxed);
+            super::release_process(&app, &session_id, &proc);
+            (model, effort)
+        };
+
+        // Run a gated readiness probe so `agy` refreshes any expired OAuth token on disk cleanly
+        // before the replacement ACP session starts, or confirms the account is genuinely signed out.
+        let signed_in = super::auth::readiness::check(&app, &session_id)
+            .ok()
+            .and_then(|r| r.signed_in);
+        if cancel_token.load(Ordering::Relaxed) {
+            proc.acp.lock().unwrap().pending_401_continuation = None;
+            return;
+        }
+        if signed_in == Some(false) {
+            proc.acp.lock().unwrap().pending_401_continuation = None;
+            let _ = crate::command_core::chat_start(
+                &app,
+                &session_id,
+                model.as_deref(),
+                effort.as_deref(),
+                false,
+            );
+            emit(&app, &session_id, json!({"type":"turnCompleted"}));
+            emit_state(&app, &session_id, AgentState::Waiting);
+            if let Ok(next) = app.chat().get(&session_id) {
+                super::auth::antigravity::require(&app, &session_id, &next);
+            }
+            return;
+        }
+
+        if let Err(err) = crate::command_core::chat_start(
+            &app,
+            &session_id,
+            model.as_deref(),
+            effort.as_deref(),
+            false,
+        ) {
+            proc.acp.lock().unwrap().pending_401_continuation = None;
+            proc.timeline.lock().unwrap().upsert(ChatRow::Error {
+                id: format!("e-acp-401-{}", now_ms()),
+                message: format!("{reason_owned} ({err})"),
+            });
+            emit(&app, &session_id, json!({"type":"turnCompleted"}));
+            emit_state(&app, &session_id, AgentState::Waiting);
+        }
+    });
+    true
+}
+
+/// Evict a poisoned ACP process after a repeated 401, or surface the sign-in panel if logged out.
+fn evict_or_require_auth_after_401(app: AppCtx, session_id: String, proc: Arc<ChatProcess>) {
+    std::thread::spawn(move || {
+        crate::agent::antigravity::bump_auth_epoch();
+        crate::agent::antigravity::invalidate_readiness_cache();
+        let signed_in = super::auth::readiness::check(&app, &session_id)
+            .ok()
+            .and_then(|r| r.signed_in);
+        let _action = proc.action.lock().unwrap();
+        let _callbacks = proc.callbacks.read().unwrap();
+        if !app.chat().owns_process(&session_id, &proc) || !proc.alive.load(Ordering::Relaxed) {
+            return;
+        }
+        if signed_in == Some(false) {
+            super::auth::antigravity::require(&app, &session_id, &proc);
+        } else {
+            proc.auth_restart.store(true, Ordering::Relaxed);
+            super::release_process(&app, &session_id, &proc);
+        }
+    });
+}
+
 /// The process is gone: close whatever was streaming and keep the journal complete.
 pub(super) fn finish(proc: &Arc<ChatProcess>) {
-    let (rows, reactive_rows, park, waiter) = {
+    let (rows, reactive_rows, park, retry_wait, transient_wait, waiter, gate_permit) = {
         let mut state = proc.acp.lock().unwrap();
         state.parked_idle = false;
         state.settled_while_parked = false;
+        state.retrying_prompt = false;
+        state.active_prompt = None;
+        state.turn_auth_error = None;
+        state.turn_transient_error = None;
+        state.transient_retry_attempts = 0;
+        state.split_transient_row_id = None;
+        state.startup_native = None;
+        let gate_permit = state.auth_gate_permit.take();
         let park = state.stop_park.take();
+        let retry_wait = state.model_retry_wait.take();
+        let transient_wait = state.transient_retry_wait.take();
         let waiter = state.retire_waiter.clone();
         let rows: Vec<ChatRow> = state.mapper.finish().into_iter().chain(state.mapper.settle_running(true)).collect();
         let reactive_rows = state.tasks.take_aborted_reactive_rows();
         flush_journal_locked(&mut state);
-        (rows, reactive_rows, park, waiter)
+        (rows, reactive_rows, park, retry_wait, transient_wait, waiter, gate_permit)
     };
+    drop(gate_permit);
     if let Some(park) = park {
         park.release("allow");
+    }
+    if let Some(wait) = retry_wait {
+        wait.wake();
+    }
+    if let Some(wait) = transient_wait {
+        wait.wake();
     }
     waiter.pending.lock().unwrap().clear();
     waiter.cv.notify_all();
@@ -1510,11 +2648,27 @@ pub(super) fn validate(proc: &ChatProcess, behavior: &str, image_count: usize) -
 pub(super) fn dispatch(proc: &Arc<ChatProcess>, text: &str, images: &[ChatImage]) -> Result<(), String> {
     let session = proc.agent_session_id.lock().unwrap().clone().ok_or("The agent has not opened its conversation yet")?;
     let id = proc.request_id("prompt");
-    let reactive_rows = {
+    let (reactive_rows, prev_retry_wait, prev_transient_wait) = {
         let mut state = proc.acp.lock().unwrap();
         let reactive_rows = state.tasks.take_aborted_reactive_rows();
         state.parked_idle = false;
         state.settled_while_parked = false;
+        state.retrying_prompt = false;
+        state.turn_auth_error = None;
+        state.turn_transient_error = None;
+        state.transient_retry_attempts = 0;
+        state.split_transient_row_id = None;
+        let prev_retry_wait = state.model_retry_wait.take();
+        let prev_transient_wait = state.transient_retry_wait.take();
+        state.active_prompt = (proc.kind == SessionKind::Antigravity).then(|| ActivePrompt {
+            text: text.to_string(),
+            images: images.to_vec(),
+            attempts: 0,
+            had_output: false,
+            had_other_output: false,
+            sole_assistant_id: None,
+            chunk_cold_error: None,
+        });
         state.mapper.begin_turn();
         state.prompt = Some(id.clone());
         state.steers.clear();
@@ -1522,13 +2676,21 @@ pub(super) fn dispatch(proc: &Arc<ChatProcess>, text: &str, images: &[ChatImage]
             state.pending_journal.push(wire::journal_prompt(text, now_ms() as i64));
             flush_journal_locked(&mut state);
         }
-        reactive_rows
+        (reactive_rows, prev_retry_wait, prev_transient_wait)
     };
+    if let Some(wait) = prev_retry_wait {
+        wait.wake();
+    }
+    if let Some(wait) = prev_transient_wait {
+        wait.wake();
+    }
     super::antigravity_tasks::settle_rows(proc, &reactive_rows);
     let result = proc.write(&wire::prompt(&id, &session, text, images));
     if result.is_err() {
         proc.pending.lock().unwrap().remove(&id);
-        proc.acp.lock().unwrap().prompt = None;
+        let mut state = proc.acp.lock().unwrap();
+        state.prompt = None;
+        state.active_prompt = None;
     }
     result
 }
@@ -1543,6 +2705,12 @@ pub(super) fn steer(proc: &Arc<ChatProcess>, text: &str, images: &[ChatImage]) -
     let session = proc.agent_session_id.lock().unwrap().clone().ok_or("The agent has not opened its conversation yet")?;
     let (id, rows, reactive_rows) = {
         let mut state = proc.acp.lock().unwrap();
+        if state.retrying_prompt {
+            if state.transient_retry_wait.is_some() {
+                return Err("Antigravity is retrying the current step; queue the message instead".into());
+            }
+            return Err("Antigravity is still loading models; queue the message instead".into());
+        }
         // The engine checks `turn.running` before choosing this path; a missing prompt here means the
         // agent already answered the turn (unless Antigravity is running a reactive wakeup turn).
         let reactive_rows = if state.prompt.is_none() && state.steers.is_empty() {
@@ -1557,6 +2725,7 @@ pub(super) fn steer(proc: &Arc<ChatProcess>, text: &str, images: &[ChatImage]) -
         };
         let id = proc.request_id("prompt");
         let rows: Vec<ChatRow> = state.mapper.finish().into_iter().collect();
+        state.active_prompt = None;
         state.steers.push(id.clone());
         if state.journal.is_some() {
             state.pending_journal.push(wire::journal_prompt(text, now_ms() as i64));
@@ -1579,6 +2748,26 @@ pub(super) fn steer(proc: &Arc<ChatProcess>, text: &str, images: &[ChatImage]) -
 pub(super) fn cancel(proc: &Arc<ChatProcess>) -> Result<(), String> {
     let session = proc.agent_session_id.lock().unwrap().clone().ok_or("The agent has not opened its conversation yet")?;
     release_parked_stop(proc, "allow");
+    let (retry_wait, transient_wait) = {
+        let mut state = proc.acp.lock().unwrap();
+        state.retrying_prompt = false;
+        if state.active_prompt.as_ref().is_some_and(|active| active.chunk_cold_error.is_some())
+            || state.split_transient_row_id.is_some()
+        {
+            let _ = state.mapper.finish();
+        }
+        state.active_prompt = None;
+        state.turn_transient_error = None;
+        state.transient_retry_attempts = 0;
+        state.split_transient_row_id = None;
+        (state.model_retry_wait.take(), state.transient_retry_wait.take())
+    };
+    if let Some(wait) = retry_wait {
+        wait.wake();
+    }
+    if let Some(wait) = transient_wait {
+        wait.wake();
+    }
     proc.write(&wire::cancel(&session))?;
     let drained: Vec<PendingRequest> = proc.acp.lock().unwrap().requests.drain().map(|(_, entry)| entry).collect();
     for entry in drained {
@@ -1608,13 +2797,30 @@ fn session(proc: &ChatProcess) -> Result<String, String> {
 /// reader thread that would deliver the answer is the one running it.
 fn set_mode_request(proc: &Arc<ChatProcess>, mode: &str, wait: bool) -> Result<(), String> {
     let session = session(proc)?;
-    let option = proc.acp.lock().unwrap().catalog.mode_option.clone();
+    let option = {
+        let mut state = proc.acp.lock().unwrap();
+        state.pending_mode = Some(mode.to_string());
+        state.catalog.mode_option.clone()
+    };
     let make = |id: &str| match &option {
         Some(option) => wire::set_config_option(id, &session, option, mode),
         None => wire::set_mode(id, &session, mode),
     };
-    send(proc, "acp_set_mode", wait, make)?;
-    proc.acp.lock().unwrap().catalog.mode = Some(mode.to_string());
+    let result = match send(proc, "acp_set_mode", wait, make) {
+        Ok(result) => result,
+        Err(err) => {
+            proc.acp.lock().unwrap().pending_mode = None;
+            return Err(err);
+        }
+    };
+    if wait {
+        let mut state = proc.acp.lock().unwrap();
+        if let Some(options) = result.as_ref().and_then(|res| res.get("configOptions")).and_then(Value::as_array) {
+            state.catalog.absorb_options(options);
+        }
+        state.pending_mode = None;
+        state.catalog.mode = Some(mode.to_string());
+    }
     Ok(())
 }
 
@@ -1629,9 +2835,13 @@ fn set_model_request(proc: &Arc<ChatProcess>, model: &str, wait: bool) -> Result
     if wait {
         let effort = {
             let mut state = proc.acp.lock().unwrap();
+            let pending_mode = state.pending_mode.clone();
             state.catalog.model = Some(model.to_string());
             if let Some(options) = result.as_ref().and_then(|res| res.get("configOptions")).and_then(Value::as_array) {
                 state.catalog.absorb_options(options);
+                if let Some(expected) = pending_mode {
+                    state.catalog.mode = Some(expected);
+                }
             }
             if state.catalog.effort_switchable() { state.catalog.effort.clone() } else { None }
         };
@@ -1672,13 +2882,13 @@ pub(super) fn sync_antigravity_permission(proc: &Arc<ChatProcess>, permission_mo
     if permission_mode == "bypassPermissions" {
         let (modes, current) = {
             let state = proc.acp.lock().unwrap();
-            let modes: Vec<String> = state.catalog.modes.iter().map(|choice| choice.id.clone()).collect();
-            (modes, state.catalog.mode.clone())
+            (
+                state.catalog.modes.clone(),
+                state.pending_mode.clone().or_else(|| state.catalog.mode.clone()),
+            )
         };
-        if let Some(chosen) = ["auto", "accept-edits", "default"]
-            .into_iter()
-            .find(|candidate| modes.iter().any(|mode| mode == candidate))
-        {
+        let chosen = antigravity_bypass_acp_mode(&modes);
+        if modes.iter().any(|choice| choice.id == chosen) {
             if current.as_deref() != Some(chosen) {
                 set_mode_request(proc, chosen, true)?;
             }
@@ -1709,8 +2919,9 @@ pub(super) fn chat_models(app: &AppCtx, proc: &Arc<ChatProcess>) -> Option<Vec<V
     let catalog = proc.acp.lock().unwrap().catalog.clone();
     if !catalog.model_switchable() { return None; }
     if proc.kind == SessionKind::Antigravity {
+        let live = crate::agent::antigravity_models::models_from_acp(app, &catalog);
         return Some(
-            crate::agent::antigravity_models::models_from_acp(app, &catalog)
+            crate::agent::antigravity_models::merge_live_with_cached(app, live)
                 .into_iter()
                 .filter_map(|model| serde_json::to_value(model).ok())
                 .collect(),
@@ -2215,6 +3426,8 @@ mod tests {
         assert_eq!(startup_mode["method"], "session/set_mode");
         assert_eq!(startup_mode["params"]["modeId"], "default");
         reply(&app, &proc, &startup_mode, json!({}));
+        notify(&app, &proc, json!({"sessionUpdate":"current_mode_update","currentModeId":"default"}));
+        assert_eq!(proc.mode.lock().unwrap().as_str(), "bypassPermissions");
         assert!(proc.collaboration_modes.lock().unwrap().is_empty());
         assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "collaborationModes"));
 
@@ -2245,6 +3458,149 @@ mod tests {
         let seen = events.lock().unwrap();
         assert!(seen.iter().any(|e| e["type"] == "settingsChanged" && e["mode"] == "plan"));
         assert!(!seen.iter().any(|e| e["type"] == "collaborationModeChanged"));
+    }
+
+    #[test]
+    fn antigravity_bypass_startup_serializes_mode_before_model_and_ignores_stale_default_updates() {
+        let app = ctx("acp-agy-bypass-startup");
+        app.db().conn.lock().unwrap().execute_batch(
+            "INSERT INTO projects(id,name,root_path,created_at) VALUES ('p','Test','/w',0); \
+             INSERT INTO sessions(id,project_id,name,kind,engine,permission_mode,created_at) VALUES ('s','p','Antigravity 1','antigravity','chat','skip',0);"
+        ).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = events.clone();
+        app.listen(&super::super::event_name("s"), move |payload| {
+            captured.lock().unwrap().push(serde_json::from_str(payload).unwrap());
+        });
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        proc.ready.store(false, Ordering::Relaxed);
+        *proc.mode.lock().unwrap() = "bypassPermissions".into();
+        *proc.model.lock().unwrap() = Some("gemini-4-hydrogen-xhigh".into());
+        *proc.effort.lock().unwrap() = None;
+        bootstrap(&app, &proc, None, Some("/w"), Some("auto"));
+        let init = written(&mut agent);
+        reply(&app, &proc, &init, json!({"agentCapabilities":{"loadSession":true}}));
+        let open = written(&mut agent);
+        reply(&app, &proc, &open, json!({
+            "sessionId": "agy-bypass-1",
+            "models": {
+                "currentModelId": "gemini-4-argon-medium",
+                "availableModels": [
+                    {"modelId": "gemini-4-argon-low", "name": "Gemini 4 Argon (Low)"},
+                    {"modelId": "gemini-4-argon-medium", "name": "Gemini 4 Argon (Medium)"},
+                    {"modelId": "gemini-4-argon-high", "name": "Gemini 4 Argon (High)"},
+                    {"modelId": "gemini-4-hydrogen-low", "name": "Gemini 4 Hydrogen (Low)"},
+                    {"modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)"},
+                    {"modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+                    {"modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (Extra)"}
+                ]
+            },
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "accept-edits", "name": "Accept Edits"},
+                    {"id": "plan", "name": "Plan"},
+                    {"id": "auto", "name": "Auto"}
+                ]
+            },
+            "configOptions": [
+                {"type": "select", "id": "mode", "category": "mode", "currentValue": "default", "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept Edits"},
+                    {"value": "plan", "name": "Plan"},
+                    {"value": "auto", "name": "Auto"}
+                ]},
+                {"type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-argon", "options": [
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]},
+                {"type": "select", "id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]}
+            ]
+        }));
+
+        // Startup must switch mode to `auto` first and hold model/effort switches until it settles.
+        let mode_req = written(&mut agent);
+        assert_eq!(mode_req["method"], "session/set_config_option");
+        assert_eq!(mode_req["params"]["configId"], "mode");
+        assert_eq!(mode_req["params"]["value"], "auto");
+
+        // Stale `default` notifications arriving before the mode switch completes must not drop Bypass.
+        notify(&app, &proc, json!({"sessionUpdate":"current_mode_update","currentModeId":"default"}));
+        notify(&app, &proc, json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {"type": "select", "id": "mode", "category": "mode", "currentValue": "default", "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept Edits"},
+                    {"value": "plan", "name": "Plan"},
+                    {"value": "auto", "name": "Auto"}
+                ]},
+                {"type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-argon", "options": [
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]},
+                {"type": "select", "id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]}
+            ]
+        }));
+        assert_eq!(proc.mode.lock().unwrap().as_str(), "bypassPermissions");
+        assert_eq!(
+            crate::db::repo::get_permission_mode(&app.db().conn.lock().unwrap(), "s").unwrap().as_deref(),
+            Some("skip")
+        );
+        assert_eq!(proc.model.lock().unwrap().as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(proc.effort.lock().unwrap().as_deref(), Some("xhigh"));
+
+        // Completing the mode switch dispatches `set_model`.
+        reply(&app, &proc, &mode_req, json!({}));
+        let set_model_req = written(&mut agent);
+        assert_eq!(set_model_req["method"], "session/set_config_option");
+        assert_eq!(set_model_req["params"]["configId"], "model");
+        assert_eq!(set_model_req["params"]["value"], "gemini-4-hydrogen");
+
+        notify(&app, &proc, json!({"sessionUpdate":"current_mode_update","currentModeId":"auto"}));
+        reply(&app, &proc, &set_model_req, json!({
+            "configOptions": [
+                {"type": "select", "id": "mode", "category": "mode", "currentValue": "auto", "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept Edits"},
+                    {"value": "plan", "name": "Plan"},
+                    {"value": "auto", "name": "Auto"}
+                ]},
+                {"type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-hydrogen", "options": [
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]},
+                {"type": "select", "id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra"}
+                ]}
+            ]
+        }));
+        let set_effort_req = written(&mut agent);
+        assert_eq!(set_effort_req["method"], "session/set_config_option");
+        assert_eq!(set_effort_req["params"]["configId"], "thought_level");
+        assert_eq!(set_effort_req["params"]["value"], "xhigh");
+
+        assert_eq!(proc.mode.lock().unwrap().as_str(), "bypassPermissions");
+        assert_eq!(
+            crate::db::repo::get_permission_mode(&app.db().conn.lock().unwrap(), "s").unwrap().as_deref(),
+            Some("skip")
+        );
+        let seen = events.lock().unwrap();
+        assert!(!seen.iter().any(|e| {
+            e["type"] == "settingsChanged" && matches!(e["mode"].as_str(), Some("default") | Some("auto"))
+        }));
     }
 
     #[test]
@@ -2786,5 +4142,832 @@ sys.exit(0 if alive else 2)
         assert_eq!(input["answers"], json!({"Deploy?": "Yes"}));
         assert_eq!(input["_answerList"], json!(["Yes"]));
         assert_eq!(output.as_deref(), Some("A1: Yes"));
+    }
+
+    #[test]
+    fn antigravity_running_session_merges_newer_cached_models_and_restarts_idle_on_unknown_model() {
+        let app = ctx("acp-agy-merge-restart");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = events.clone();
+        app.listen(&super::super::event_name("s"), move |payload| {
+            captured.lock().unwrap().push(serde_json::from_str(payload).unwrap());
+        });
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        proc.ready.store(false, Ordering::Relaxed);
+        bootstrap(&app, &proc, None, Some("/w"), None);
+        let init = written(&mut agent);
+        reply(&app, &proc, &init, json!({"agentCapabilities":{"loadSession":true}}));
+        let open = written(&mut agent);
+        reply(&app, &proc, &open, json!({
+            "sessionId": "agy-old-1",
+            "models": {
+                "currentModelId": "gemini-4-argon-medium",
+                "availableModels": [
+                    {"modelId": "gemini-4-argon-medium", "name": "Gemini 4 Argon (Medium)"},
+                    {"modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"}
+                ]
+            },
+            "configOptions": [
+                {"type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-argon", "options": [
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]}
+            ]
+        }));
+
+        // Register the live session in `app.chat()` so `remember_acp` notifies it immediately.
+        app.chat().sessions.lock().unwrap().insert("s".into(), proc.clone());
+
+        // Simulate a newer model (`gemini-4-neon`) discovered later by another session or background refresh.
+        let mut newer = Catalog::default();
+        newer.absorb_session(&json!({
+            "configOptions": [
+                {"type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]}
+            ]
+        }));
+        crate::agent::antigravity_models::remember_acp(&app, &newer);
+
+        let models = chat_models(&app, &proc).unwrap();
+        assert!(models.iter().any(|m| m["id"] == "gemini-4-neon"));
+        assert!(events.lock().unwrap().iter().any(|e| e["type"] == "models"));
+
+        // Selecting `gemini-4-neon` on the stale running process releases it cleanly when the process
+        // replies with `Unknown model ID`, allowing the next turn to start a fresh `agy acp`.
+        let proc_t = proc.clone();
+        let app_t = app.clone();
+        let responder = std::thread::spawn(move || {
+            let req = written(&mut agent);
+            assert_eq!(req["method"], "session/set_config_option");
+            assert_eq!(req["params"]["value"], "gemini-4-neon");
+            handle_line(&app_t, "s", &proc_t, &json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32602, "message": "Unknown model ID: gemini-4-neon"}
+            }).to_string());
+        });
+        app.chat().set_model_with_app(&app, "s", Some("gemini-4-neon")).unwrap();
+        responder.join().unwrap();
+        assert!(!proc.alive.load(Ordering::Relaxed));
+        assert!(proc.released.load(Ordering::Relaxed));
+        assert_eq!(proc.model.lock().unwrap().as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn antigravity_cold_model_error_retries_silently_and_recovers() {
+        let app = ctx("acp-agy-cold-retry");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        *proc.agent_session_id.lock().unwrap() = Some("s1".into());
+        proc.ready.store(true, Ordering::Relaxed);
+        proc.turn.lock().unwrap().running = true;
+
+        dispatch(&proc, "continue", &[]).unwrap();
+        let first = written(&mut agent);
+        assert_eq!(first["method"], "session/prompt");
+        assert_eq!(first["params"]["prompt"], json!([{"type":"text","text":"continue"}]));
+
+        // Simulate `agy acp` rejecting the prompt before `FetchAvailableModels` finishes.
+        handle_line(&app, "s", &proc, &json!({
+            "jsonrpc": "2.0",
+            "id": first["id"],
+            "error": {
+                "code": -32603,
+                "message": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+            }
+        }).to_string());
+        assert!(proc.turn.lock().unwrap().running);
+        assert!(has_active_prompt(&proc));
+        assert!(!proc.timeline.lock().unwrap().rows.iter().any(|r| matches!(r, ChatRow::Error { .. })));
+
+        // The retry thread re-dispatches `session/prompt` transparently after backoff.
+        let retry = written(&mut agent);
+        assert_eq!(retry["method"], "session/prompt");
+        assert_ne!(retry["id"], first["id"]);
+        assert_eq!(retry["params"]["prompt"], json!([{"type":"text","text":"continue"}]));
+
+        notify(&app, &proc, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered"}}));
+        reply(&app, &proc, &retry, json!({"stopReason":"end_turn"}));
+        assert!(!proc.turn.lock().unwrap().running);
+        let rows = proc.timeline.lock().unwrap().rows.clone();
+        assert!(!rows.iter().any(|r| matches!(r, ChatRow::Error { .. })));
+        assert!(rows.iter().any(|r| matches!(r, ChatRow::Assistant { text, streaming: false, .. } if text == "Recovered")));
+    }
+
+    #[test]
+    fn antigravity_cold_model_retry_cancels_cleanly_and_surfaces_error_after_exhaustion() {
+        // Case 1: interrupting during retry backoff finishes the turn without an error row.
+        let app = ctx("acp-agy-cold-cancel");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        *proc.agent_session_id.lock().unwrap() = Some("s1".into());
+        proc.ready.store(true, Ordering::Relaxed);
+        proc.turn.lock().unwrap().running = true;
+
+        dispatch(&proc, "continue", &[]).unwrap();
+        let first = written(&mut agent);
+        handle_line(&app, "s", &proc, &json!({
+            "jsonrpc": "2.0",
+            "id": first["id"],
+            "error": {
+                "code": -32603,
+                "message": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+            }
+        }).to_string());
+        let ended = {
+            let mut turn = proc.turn.lock().unwrap();
+            super::super::interrupt_locked(&app, &proc, &mut turn).unwrap()
+        };
+        assert!(ended.is_some());
+        assert!(!proc.turn.lock().unwrap().running);
+        assert!(!has_active_prompt(&proc));
+        assert!(!proc.timeline.lock().unwrap().rows.iter().any(|r| matches!(r, ChatRow::Error { .. })));
+
+        // Case 2: if every retry keeps failing, the real error is surfaced once the budget runs out.
+        let app2 = ctx("acp-agy-cold-exhaust");
+        let (proc2, mut agent2) = wired(SessionKind::Antigravity);
+        *proc2.agent_session_id.lock().unwrap() = Some("s2".into());
+        proc2.ready.store(true, Ordering::Relaxed);
+        proc2.turn.lock().unwrap().running = true;
+
+        dispatch(&proc2, "continue", &[]).unwrap();
+        let mut current = written(&mut agent2);
+        for attempt in 0..=cold_model_retry_delays().len() {
+            handle_line(&app2, "s", &proc2, &json!({
+                "jsonrpc": "2.0",
+                "id": current["id"],
+                "error": {
+                    "code": -32603,
+                    "message": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+                }
+            }).to_string());
+            if attempt < cold_model_retry_delays().len() {
+                current = written(&mut agent2);
+            }
+        }
+        assert!(!proc2.turn.lock().unwrap().running);
+        assert!(proc2.timeline.lock().unwrap().rows.iter().any(|r| {
+            matches!(r, ChatRow::Error { message, .. } if message.contains("MODEL_PLACEHOLDER_M532"))
+        }));
+    }
+
+    #[test]
+    fn antigravity_startup_holds_ready_until_mode_and_model_settle_and_applies_late_models() {
+        let app = ctx("acp-agy-startup-hold");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        proc.ready.store(false, Ordering::Relaxed);
+        *proc.mode.lock().unwrap() = "bypassPermissions".into();
+        *proc.model.lock().unwrap() = Some("gemini-4-neon".into());
+        *proc.effort.lock().unwrap() = Some("high".into());
+
+        bootstrap(&app, &proc, None, Some("/w"), Some("auto"));
+        let init = written(&mut agent);
+        reply(&app, &proc, &init, json!({"agentCapabilities":{"loadSession":true}}));
+        let open = written(&mut agent);
+        // Simulate `session/new` returning before `FetchAvailableModels` has populated models.
+        reply(&app, &proc, &open, json!({
+            "sessionId": "agy-cold-1",
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "auto", "name": "Auto"}
+                ]
+            }
+        }));
+        // Startup must wait for `set_mode` before marking ready.
+        let mode_req = written(&mut agent);
+        assert_eq!(mode_req["method"], "session/set_mode");
+        assert!(!proc.ready.load(Ordering::Relaxed));
+        assert!(proc.acp.lock().unwrap().awaiting_initial_models);
+
+        reply(&app, &proc, &mode_req, json!({}));
+        assert!(proc.ready.load(Ordering::Relaxed));
+        // Saved model stays preserved while waiting for `config_option_update`.
+        assert_eq!(proc.model.lock().unwrap().as_deref(), Some("gemini-4-neon"));
+
+        // Late `config_option_update` arrives once `FetchAvailableModels` finishes: apply saved model
+        // instead of overwriting it with the agent's default `gemini-4-argon`.
+        notify(&app, &proc, json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {"type": "select", "id": "model", "category": "model", "currentValue": "gemini-4-argon", "options": [
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
+                ]},
+                {"type": "select", "id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]}
+            ]
+        }));
+        let set_model_req = written(&mut agent);
+        assert_eq!(set_model_req["method"], "session/set_config_option");
+        assert_eq!(set_model_req["params"]["configId"], "model");
+        assert_eq!(set_model_req["params"]["value"], "gemini-4-neon");
+        assert_eq!(proc.model.lock().unwrap().as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn antigravity_chunk_cold_model_error_retries_silently_and_syncs_default_model() {
+        let app = ctx("acp-agy-chunk-cold-retry");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        *proc.agent_session_id.lock().unwrap() = Some("s1".into());
+        proc.ready.store(true, Ordering::Relaxed);
+        proc.turn.lock().unwrap().running = true;
+
+        dispatch(&proc, "vtell?", &[]).unwrap();
+        let first = written(&mut agent);
+        assert_eq!(first["method"], "session/prompt");
+
+        // Simulate `agy acp` 1.5.14 emitting `ERROR_MESSAGE` as a warning-prefixed
+        // `agent_message_chunk` followed by a normal `stopReason: "end_turn"` response.
+        notify(&app, &proc, json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"
+            }
+        }));
+        reply(&app, &proc, &first, json!({"stopReason": "end_turn"}));
+
+        assert!(proc.turn.lock().unwrap().running);
+        assert!(has_active_prompt(&proc));
+        assert!(proc.timeline.lock().unwrap().rows.is_empty());
+
+        // With `proc.model` unset, retry pushes a fallback model via `session/set_config_option`.
+        let set_model_req = written(&mut agent);
+        assert_eq!(set_model_req["method"], "session/set_config_option");
+        assert_eq!(set_model_req["params"]["configId"], "model");
+        let chosen = set_model_req["params"]["value"].as_str().unwrap().to_string();
+        assert!(!chosen.is_empty());
+        reply(&app, &proc, &set_model_req, json!({
+            "configOptions": [{
+                "type": "select",
+                "id": "model",
+                "category": "model",
+                "currentValue": chosen,
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-argon", "name": "Gemini 4 Argon"}
+                ]
+            }]
+        }));
+
+        let retry = written(&mut agent);
+        assert_eq!(proc.model.lock().unwrap().as_deref(), Some(chosen.as_str()));
+        assert_eq!(retry["method"], "session/prompt");
+        assert_ne!(retry["id"], first["id"]);
+        assert_eq!(retry["params"]["prompt"], json!([{"type":"text","text":"vtell?"}]));
+
+        notify(&app, &proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recovered"}}));
+        reply(&app, &proc, &retry, json!({"stopReason": "end_turn"}));
+        assert!(!proc.turn.lock().unwrap().running);
+        let rows = proc.timeline.lock().unwrap().rows.clone();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], ChatRow::Assistant { text, streaming: false, .. } if text == "Recovered"));
+    }
+
+    #[test]
+    fn antigravity_chunk_cold_model_error_retracts_split_chunks_and_surfaces_error_on_exhaustion() {
+        // Case 1: split chunks retract the partial warning row once the full cold-start error arrives.
+        let app = ctx("acp-agy-chunk-split");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        *proc.agent_session_id.lock().unwrap() = Some("s1".into());
+        *proc.model.lock().unwrap() = Some("gemini-4-neon".into());
+        proc.ready.store(true, Ordering::Relaxed);
+        proc.turn.lock().unwrap().running = true;
+
+        dispatch(&proc, "hello", &[]).unwrap();
+        let first = written(&mut agent);
+        notify(&app, &proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ "}}));
+        assert_eq!(proc.timeline.lock().unwrap().rows.len(), 1);
+        notify(&app, &proc, json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n"}
+        }));
+        assert!(proc.timeline.lock().unwrap().rows.is_empty());
+        reply(&app, &proc, &first, json!({"stopReason": "end_turn"}));
+
+        let retry = written(&mut agent);
+        assert_eq!(retry["method"], "session/prompt");
+        notify(&app, &proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "All good"}}));
+        reply(&app, &proc, &retry, json!({"stopReason": "end_turn"}));
+        let rows = proc.timeline.lock().unwrap().rows.clone();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0], ChatRow::Assistant { text, streaming: false, .. } if text == "All good"));
+
+        // Case 2: if every retry keeps returning the warning chunk, surface a real Error row on exhaustion.
+        let app2 = ctx("acp-agy-chunk-exhaust");
+        let (proc2, mut agent2) = wired(SessionKind::Antigravity);
+        *proc2.agent_session_id.lock().unwrap() = Some("s2".into());
+        *proc2.model.lock().unwrap() = Some("gemini-4-neon".into());
+        proc2.ready.store(true, Ordering::Relaxed);
+        proc2.turn.lock().unwrap().running = true;
+
+        dispatch(&proc2, "hello", &[]).unwrap();
+        let mut current = written(&mut agent2);
+        for attempt in 0..=cold_model_retry_delays().len() {
+            notify(&app2, &proc2, json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"
+                }
+            }));
+            reply(&app2, &proc2, &current, json!({"stopReason": "end_turn"}));
+            if attempt < cold_model_retry_delays().len() {
+                let set_model = written(&mut agent2);
+                assert_eq!(set_model["method"], "session/set_config_option");
+                handle_line(&app2, "s", &proc2, &json!({
+                    "jsonrpc": "2.0",
+                    "id": set_model["id"],
+                    "error": {"code": -32603, "message": "models unavailable"}
+                }).to_string());
+                current = written(&mut agent2);
+                assert_eq!(current["method"], "session/prompt");
+            }
+        }
+        assert!(!proc2.turn.lock().unwrap().running);
+        let rows = proc2.timeline.lock().unwrap().rows.clone();
+        assert!(!rows.iter().any(|r| matches!(r, ChatRow::Assistant { .. })));
+        assert!(rows.iter().any(|r| {
+            matches!(r, ChatRow::Error { message, .. } if message.contains("plan model not specified"))
+        }));
+    }
+
+    #[test]
+    fn session_load_flushes_replace_rows_before_announcing_session_ready() {
+        let app = ctx("acp-flush-before-session");
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _listener = app.listen("chat://event/s", move |payload| {
+            if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                if let Some(kind) = val.get("type").and_then(Value::as_str) {
+                    sink.lock().unwrap().push(kind.to_string());
+                }
+            }
+        });
+
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        bootstrap(&app, &proc, Some("agy-resume-1"), Some("/w"), None);
+        let init = written(&mut agent);
+        reply(&app, &proc, &init, json!({"agentCapabilities":{"loadSession":true}}));
+        let load = written(&mut agent);
+        assert_eq!(load["method"], "session/load");
+        notify(&app, &proc, json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Earlier prompt"}}));
+        notify(&app, &proc, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Earlier answer"}}));
+        reply(&app, &proc, &load, json!({"sessionId":"agy-resume-1"}));
+
+        let recorded = events.lock().unwrap().clone();
+        let replace_idx = recorded.iter().position(|kind| kind == "replaceRows").expect("replaceRows emitted synchronously");
+        let session_idx = recorded.iter().position(|kind| kind == "session").expect("session ready emitted");
+        assert!(replace_idx < session_idx, "expected replaceRows before session, got {recorded:?}");
+        assert!(matches!(proc.timeline.lock().unwrap().take_flush(), super::super::TimelineFlush::None));
+    }
+
+    #[cfg(unix)]
+    fn write_mock_agy_script(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state_path = dir.join("state.json");
+        std::fs::write(
+            &state_path,
+            json!({
+                "acp_spawns": 0,
+                "list_probes": 0,
+                "always_401": false,
+                "prompts": [],
+                "history": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let conv_id = format!("conv-{}", uuid::Uuid::new_v4());
+        let bin_path = dir.join("mock-agy");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+STATE_PATH = {state:?}
+CONV_ID = {conv_id:?}
+ERR_401 = "\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.\n"
+RECOVERY = {recovery:?}
+
+def load_state():
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_state(st):
+    tmp = STATE_PATH + f".tmp.{{os.getpid()}}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_PATH)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def notify(sid, update):
+    send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": update}}}})
+
+if any(arg in ("--version", "-v", "version") for arg in sys.argv[1:]):
+    sys.stdout.write("agy 1.5.14\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"agentCapabilities": {{"loadSession": True}}}}}})
+    elif method == "session/list":
+        st = load_state()
+        st["list_probes"] = st.get("list_probes", 0) + 1
+        save_state(st)
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessions": []}}}})
+    elif method == "session/new":
+        st = load_state()
+        st["acp_spawns"] = st.get("acp_spawns", 0) + 1
+        save_state(st)
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{
+            "sessionId": CONV_ID,
+            "modes": {{"currentModeId": "default", "availableModes": [{{"id": "default", "name": "Default"}}]}}
+        }}}})
+    elif method == "session/load":
+        sid = params.get("sessionId") or CONV_ID
+        st = load_state()
+        st["acp_spawns"] = st.get("acp_spawns", 0) + 1
+        history = list(st.get("history") or [])
+        save_state(st)
+        for upd in history:
+            notify(sid, upd)
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{
+            "sessionId": sid,
+            "modes": {{"currentModeId": "default", "availableModes": [{{"id": "default", "name": "Default"}}]}}
+        }}}})
+    elif method in ("session/set_mode", "session/set_config_option"):
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId") or CONV_ID
+        prompt_items = params.get("prompt") or []
+        text = prompt_items[0].get("text", "") if prompt_items else ""
+        st = load_state()
+        st["prompts"].append(text)
+        user_upd = {{"sessionUpdate": "user_message_chunk", "content": {{"type": "text", "text": text}}}}
+        st["history"].append(user_upd)
+        if st.get("always_401"):
+            err_upd = {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": ERR_401}}}}
+            st["history"].append(err_upd)
+            save_state(st)
+            notify(sid, err_upd)
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        elif text == "Submit 6 Play Console declarations":
+            part_upd = {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Submitting 6 declarations..."}}}}
+            err_upd = {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": ERR_401}}}}
+            st["history"].extend([part_upd, err_upd])
+            save_state(st)
+            notify(sid, part_upd)
+            notify(sid, err_upd)
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            reply_text = "Completed all 6 declarations." if text == RECOVERY else f"Completed: {{text}}"
+            ans_upd = {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": reply_text}}}}
+            st["history"].append(ans_upd)
+            save_state(st)
+            notify(sid, ans_upd)
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            state = state_path.to_string_lossy(),
+            conv_id = conv_id,
+            recovery = AUTH_RECOVERY_PROMPT,
+        );
+        std::fs::write(&bin_path, script).unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin_path, state_path)
+    }
+
+    #[cfg(unix)]
+    fn setup_mock_agy_session(tag: &str) -> (AppCtx, String, std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vlx-mock-agy-{tag}-{}", uuid::Uuid::new_v4()));
+        let workdir = dir.join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let (bin_path, state_path) = write_mock_agy_script(&dir);
+        let db = crate::db::Db::open(&dir.join("t.db")).unwrap();
+        let app = AppCtx::Headless(Arc::new(crate::host::HeadlessHost::new(dir.clone(), db)));
+        #[allow(irrefutable_let_patterns)]
+        if let AppCtx::Headless(host) = &app {
+            host.set_hooks(crate::agent::server::HookServer { port: 0, token: "fixture".into() });
+        }
+        let sid = format!("sid-{tag}-{}", uuid::Uuid::new_v4());
+        {
+            let conn = app.db().conn.lock().unwrap();
+            crate::db::system_collections::ensure(&conn).unwrap();
+            crate::db::repo::create_session_identified(
+                &conn,
+                &sid,
+                crate::db::system_collections::CHAT,
+                None,
+                tag,
+                SessionKind::Antigravity,
+                None,
+                workdir.to_str(),
+                None,
+                None,
+                None,
+                None,
+                Some("default"),
+                None,
+                None,
+                bin_path.to_str(),
+                Some("chat"),
+            )
+            .unwrap();
+        }
+        crate::command_core::chat_start(&app, &sid, None, None, false).unwrap();
+        let proc = app.chat().get(&sid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !proc.ready.load(Ordering::Relaxed) && Instant::now() < deadline {
+            if !proc.alive.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            proc.ready.load(Ordering::Relaxed),
+            "mock agy ACP did not become ready: alive={}, stderr={:?}, rows={:?}",
+            proc.alive.load(Ordering::Relaxed),
+            proc.stderr.lock().unwrap().as_str(),
+            app.chat().snapshot(&sid).rows
+        );
+        (app, sid, dir, state_path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_streamed_401_restarts_process_resumes_turn_and_stops_on_second_401() {
+        let _epoch_guard = crate::agent::antigravity::test_auth_epoch_lock();
+        let (app, sid, dir, state_path) = setup_mock_agy_session("recover-401");
+        let pid1 = app.chat().get(&sid).unwrap().pid;
+
+        // Turn 1 hits a mid-turn streamed 401 warning; VelaTerm must restart `agy acp`, suppress the
+        // raw warning and internal continuation prompt, and finish the turn cleanly.
+        let mid1 = format!("msg-{}", uuid::Uuid::new_v4());
+        crate::command_core::chat_send(
+            &app,
+            &sid,
+            "Submit 6 Play Console declarations",
+            vec![],
+            Some("queue"),
+            Some(&mid1),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut recovered_pid = pid1;
+        loop {
+            let snap = app.chat().snapshot(&sid);
+            let completed = snap.rows.iter().any(|r| {
+                matches!(r, ChatRow::Assistant { text, streaming: false, .. } if text == "Completed all 6 declarations.")
+            });
+            if completed && snap.turn_started_at.is_none() {
+                if let Ok(proc) = app.chat().get(&sid) {
+                    recovered_pid = proc.pid;
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "401 auto-recovery did not complete in time; rows={:?}", snap.rows);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_ne!(recovered_pid, pid1, "expected `agy acp` to restart onto a fresh OS process");
+        let snap1 = app.chat().snapshot(&sid);
+        assert!(!snap1.rows.iter().any(|r| matches!(r, ChatRow::Error { .. })), "unexpected error row: {:?}", snap1.rows);
+        assert!(!snap1.rows.iter().any(|r| matches!(r, ChatRow::User { text, .. } if text == AUTH_RECOVERY_PROMPT)));
+        assert!(!snap1.rows.iter().any(|r| matches!(r, ChatRow::Assistant { text, .. } if text.contains("UNAUTHENTICATED"))));
+        assert!(snap1.rows.iter().any(|r| matches!(r, ChatRow::Assistant { text, .. } if text == "Submitting 6 declarations...")));
+
+        // Cold reopen (`session/load` with `suppress_replay_401 == false`) must keep the earlier recovered 401 hidden.
+        crate::command_core::chat_stop(&app, &sid).unwrap();
+        crate::command_core::chat_start(&app, &sid, None, None, false).unwrap();
+        let reopened = app.chat().get(&sid).unwrap();
+        let reopen_deadline = Instant::now() + Duration::from_secs(10);
+        while !reopened.ready.load(Ordering::Relaxed) && Instant::now() < reopen_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let reopened_rows = app.chat().snapshot(&sid).rows;
+        assert!(!reopened_rows.iter().any(|r| matches!(r, ChatRow::Error { .. })), "reopened rows had error: {reopened_rows:?}");
+        assert!(!reopened_rows.iter().any(|r| matches!(r, ChatRow::Assistant { text, .. } if text.contains("UNAUTHENTICATED"))));
+        assert!(!reopened_rows.iter().any(|r| matches!(r, ChatRow::User { text, .. } if text == AUTH_RECOVERY_PROMPT)));
+
+        // Turn 2: if 401 persists after the one-shot restart, stop retrying and surface the error row.
+        let mut st: Value = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        let spawns_before_turn2 = st["acp_spawns"].as_u64().unwrap();
+        st["always_401"] = json!(true);
+        std::fs::write(&state_path, st.to_string()).unwrap();
+
+        let mid2 = format!("msg-{}", uuid::Uuid::new_v4());
+        crate::command_core::chat_send(&app, &sid, "Trigger persistent 401", vec![], Some("queue"), Some(&mid2)).unwrap();
+        let err_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = app.chat().snapshot(&sid);
+            let has_err = snap.rows.iter().any(|r| {
+                matches!(r, ChatRow::Error { message, .. } if message.contains("UNAUTHENTICATED (code 401)"))
+            });
+            if has_err && snap.turn_started_at.is_none() {
+                break;
+            }
+            assert!(Instant::now() < err_deadline, "persistent 401 did not settle with Error row; rows={:?}", snap.rows);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let st_after: Value = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            st_after["acp_spawns"].as_u64().unwrap(),
+            spawns_before_turn2 + 1,
+            "persistent 401 must restart at most once per turn"
+        );
+
+        let _ = crate::command_core::chat_stop(&app, &sid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_idle_session_rotates_proactively_after_auth_epoch_bump() {
+        let _epoch_guard = crate::agent::antigravity::test_auth_epoch_lock();
+        let (app, sid, dir, _state_path) = setup_mock_agy_session("idle-rotate");
+        let pid1 = app.chat().get(&sid).unwrap().pid;
+
+        // Simulate another session or login refreshing Antigravity credentials on disk.
+        crate::agent::antigravity::bump_auth_epoch();
+
+        let mid = format!("msg-{}", uuid::Uuid::new_v4());
+        crate::command_core::chat_send(&app, &sid, "Run after token refresh", vec![], Some("queue"), Some(&mid)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = app.chat().snapshot(&sid);
+            let done = snap.rows.iter().any(|r| {
+                matches!(r, ChatRow::Assistant { text, streaming: false, .. } if text == "Completed: Run after token refresh")
+            });
+            if done && snap.turn_started_at.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "rotated prompt did not finish; rows={:?}", snap.rows);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pid2 = app.chat().get(&sid).unwrap().pid;
+        assert_ne!(pid2, pid1, "idle ACP process launched under an older auth_epoch must rotate before sending");
+
+        let _ = crate::command_core::chat_stop(&app, &sid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_mid_turn_transient_404_retries_in_place_and_keeps_prior_tools() {
+        let app = ctx("acp-agy-transient-404");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        *proc.agent_session_id.lock().unwrap() = Some("s1".into());
+        proc.ready.store(true, Ordering::Relaxed);
+        proc.turn.lock().unwrap().running = true;
+
+        dispatch(&proc, "Inspect readiness", &[]).unwrap();
+        let first = written(&mut agent);
+        assert_eq!(first["method"], "session/prompt");
+
+        // Simulate two completed Read tool calls followed by a transient upstream 404 chunk.
+        notify(&app, &proc, json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "read-1",
+            "title": "Read useAgentReadiness.ts",
+            "kind": "read",
+            "status": "completed"
+        }));
+        notify(&app, &proc, json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "read-2",
+            "title": "Read readiness.rs",
+            "kind": "read",
+            "status": "completed"
+        }));
+        notify(&app, &proc, json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"
+            }
+        }));
+        reply(&app, &proc, &first, json!({"stopReason": "end_turn"}));
+
+        // The turn must remain active and automatically send the internal continuation prompt.
+        assert!(proc.turn.lock().unwrap().running);
+        assert!(has_active_prompt(&proc));
+        let retry = written(&mut agent);
+        assert_eq!(retry["method"], "session/prompt");
+        assert_eq!(retry["params"]["prompt"][0]["text"], TRANSIENT_RECOVERY_PROMPT);
+
+        // Once the retry succeeds, the prior tool calls and final answer remain cleanly on screen.
+        notify(&app, &proc, json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Readiness analysis finished."}
+        }));
+        reply(&app, &proc, &retry, json!({"stopReason": "end_turn"}));
+
+        assert!(!proc.turn.lock().unwrap().running);
+        let rows = proc.timeline.lock().unwrap().rows.clone();
+        assert_eq!(rows.len(), 3, "expected 2 tool rows + 1 assistant row, got {rows:?}");
+        assert!(rows.iter().all(|r| !matches!(r, ChatRow::Error { .. })));
+        assert!(rows.iter().all(|r| !matches!(r, ChatRow::Assistant { text, .. } if text.contains("NOT_FOUND"))));
+        assert!(matches!(&rows[2], ChatRow::Assistant { text, streaming: false, .. } if text == "Readiness analysis finished."));
+
+        // Replay via `session/load` hides a recovered transient warning + continuation prompt,
+        // while converting an unrecovered trailing transient warning into a proper Error row.
+        let (replay_proc, mut replay_agent) = wired(SessionKind::Antigravity);
+        bootstrap(&app, &replay_proc, Some("s1"), Some("/w"), None);
+        let init = written(&mut replay_agent);
+        reply(&app, &replay_proc, &init, json!({"agentCapabilities": {"loadSession": true}}));
+        let load = written(&mut replay_agent);
+        assert_eq!(load["method"], "session/load");
+        notify(&app, &replay_proc, json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Inspect readiness"}}));
+        notify(&app, &replay_proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"}}));
+        notify(&app, &replay_proc, json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": TRANSIENT_RECOVERY_PROMPT}}));
+        notify(&app, &replay_proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Readiness analysis finished."}}));
+        notify(&app, &replay_proc, json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Follow up"}}));
+        notify(&app, &replay_proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ INTERNAL (code 500): Internal error encountered.\n"}}));
+        reply(&app, &replay_proc, &load, json!({"sessionId": "s1"}));
+
+        let replayed = replay_proc.timeline.lock().unwrap().rows.clone();
+        assert_eq!(replayed.len(), 4, "expected recovered 404 hidden and unrecovered 500 as Error row: {replayed:?}");
+        assert!(matches!(&replayed[0], ChatRow::User { text, .. } if text == "Inspect readiness"));
+        assert!(matches!(&replayed[1], ChatRow::Assistant { text, .. } if text == "Readiness analysis finished."));
+        assert!(matches!(&replayed[2], ChatRow::User { text, .. } if text == "Follow up"));
+        assert!(matches!(&replayed[3], ChatRow::Error { message, .. } if message == "INTERNAL (code 500): Internal error encountered."));
+    }
+
+    #[test]
+    fn antigravity_split_transient_error_retracts_exhausts_to_error_and_cancels_cleanly() {
+        // Case 1: split chunks retract cleanly and convert to a proper Error row after retries exhaust.
+        let app = ctx("acp-agy-transient-exhaust");
+        let (proc, mut agent) = wired(SessionKind::Antigravity);
+        *proc.agent_session_id.lock().unwrap() = Some("s1".into());
+        proc.ready.store(true, Ordering::Relaxed);
+        proc.turn.lock().unwrap().running = true;
+
+        dispatch(&proc, "Check status", &[]).unwrap();
+        let mut current = written(&mut agent);
+        for attempt in 0..=transient_upstream_retry_delays().len() {
+            notify(&app, &proc, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ "}}));
+            notify(&app, &proc, json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "NOT_FOUND (code 404): Requested entity was not found.\n"}
+            }));
+            assert!(proc.timeline.lock().unwrap().rows.is_empty(), "split transient warning must be retracted immediately");
+            reply(&app, &proc, &current, json!({"stopReason": "end_turn"}));
+            if attempt < transient_upstream_retry_delays().len() {
+                current = written(&mut agent);
+                assert_eq!(current["method"], "session/prompt");
+                assert_eq!(current["params"]["prompt"][0]["text"], TRANSIENT_RECOVERY_PROMPT);
+            }
+        }
+        assert!(!proc.turn.lock().unwrap().running);
+        let rows = proc.timeline.lock().unwrap().rows.clone();
+        assert!(!rows.iter().any(|r| matches!(r, ChatRow::Assistant { .. })));
+        assert!(rows.iter().any(|r| {
+            matches!(r, ChatRow::Error { message, .. } if message == "NOT_FOUND (code 404): Requested entity was not found.")
+        }));
+
+        // Case 2: canceling while sleeping in transient backoff aborts without sending a retry prompt.
+        let app2 = ctx("acp-agy-transient-cancel");
+        let (proc2, mut agent2) = wired(SessionKind::Antigravity);
+        *proc2.agent_session_id.lock().unwrap() = Some("s2".into());
+        proc2.ready.store(true, Ordering::Relaxed);
+        proc2.turn.lock().unwrap().running = true;
+
+        dispatch(&proc2, "Run task", &[]).unwrap();
+        let first = written(&mut agent2);
+        notify(&app2, &proc2, json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "\n⚠ request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF\n"}
+        }));
+        reply(&app2, &proc2, &first, json!({"stopReason": "end_turn"}));
+        assert!(proc2.acp.lock().unwrap().retrying_prompt);
+
+        proc2.turn.lock().unwrap().interrupted = true;
+        cancel(&proc2).unwrap();
+        let cancel_msg = written(&mut agent2);
+        assert_eq!(cancel_msg["method"], "session/cancel");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!proc2.acp.lock().unwrap().retrying_prompt);
+        assert!(proc2.acp.lock().unwrap().prompt.is_none());
     }
 }

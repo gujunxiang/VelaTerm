@@ -163,6 +163,16 @@ pub fn session_resume(id: &str, session: &str, cwd: &str) -> Value {
     request(id, "session/resume", json!({"sessionId": session, "cwd": cwd, "mcpServers": []}))
 }
 
+/// List conversations to probe whether the server is authenticated without creating a session.
+pub fn session_list(id: &str) -> Value {
+    request(id, "session/list", json!({}))
+}
+
+/// Clear the ACP agent's saved credentials when the server advertises `agentCapabilities.auth.logout`.
+pub fn logout(id: &str) -> Value {
+    request(id, "logout", json!({}))
+}
+
 /// A turn: the text block first, then any images.
 pub fn prompt(id: &str, session: &str, text: &str, images: &[super::protocol::ChatImage]) -> Value {
     let mut blocks = Vec::new();
@@ -242,6 +252,71 @@ pub fn auth_required(error: &Value) -> bool {
 /// Whether an error says the agent has no API key to call its model with.
 pub fn api_key_missing(error: &Value) -> bool {
     error_text(error).to_ascii_lowercase().contains("no api key")
+}
+
+/// Whether an error message means Antigravity's in-memory model catalogue has not finished loading
+/// right after `agy acp` booted (e.g., `FetchAvailableModels` is still in flight).
+pub fn antigravity_model_not_ready_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("failed to construct executor") {
+        return false;
+    }
+    lower.contains("unknown model key")
+        || lower.contains("plan model not specified")
+        || (lower.contains("model not found") && lower.contains("model_placeholder_"))
+}
+
+/// Whether a JSON-RPC prompt error means Antigravity's in-memory model catalogue has not finished
+/// loading right after `agy acp` booted.
+pub fn antigravity_model_not_ready(error: &Value) -> bool {
+    antigravity_model_not_ready_text(&error_text(error))
+}
+
+/// Whether a cold-start Antigravity error message failed specifically because the new session has
+/// no active plan model assigned yet.
+pub fn antigravity_plan_model_missing_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("failed to construct executor") && lower.contains("plan model not specified")
+}
+
+/// Whether a cold-start Antigravity prompt failed specifically because the new session has no
+/// active plan model assigned yet.
+pub fn antigravity_plan_model_missing(error: &Value) -> bool {
+    antigravity_plan_model_missing_text(&error_text(error))
+}
+
+/// Whether an ACP JSON-RPC error reports an Antigravity Google OAuth 401 credential failure.
+pub fn antigravity_401_error(error: &Value) -> bool {
+    super::antigravity_protocol::is_oauth_401_error(&error_text(error))
+}
+
+/// Whether an ACP JSON-RPC error reports a transient Antigravity upstream API or transport error.
+pub fn antigravity_transient_error(error: &Value) -> bool {
+    super::antigravity_protocol::is_transient_upstream_error(&error_text(error))
+}
+
+/// Plain text carried by a `session/update` chunk notification, if any.
+pub fn update_text(update: &Value) -> Option<String> {
+    content_text(update.get("content"))
+}
+
+/// Extract the underlying error message when `agy acp` delivers a cold-start executor error as a
+/// warning-prefixed `agent_message_chunk` (`\n⚠ failed to construct executor: ...\n`) instead of a
+/// JSON-RPC error response.
+pub fn antigravity_cold_model_chunk_error(text: &str) -> Option<String> {
+    let body = text.trim().strip_prefix('⚠')?.trim();
+    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    if !first.to_ascii_lowercase().starts_with("failed to construct executor") {
+        return None;
+    }
+    if !antigravity_model_not_ready_text(first) {
+        return None;
+    }
+    if lines.any(|line| !line.to_ascii_lowercase().starts_with("error id:")) {
+        return None;
+    }
+    Some(first.to_string())
 }
 
 /// The readable part of a JSON-RPC error, preferring the detail an agent puts in `data`.
@@ -340,13 +415,13 @@ impl Catalog {
     }
 
     /// Fold in a `config_option_update`, which always carries the complete set.
-    pub fn absorb_options(&mut self, options: &[Value]) {
+    pub fn absorb_options(&mut self, options: &[Value]) -> bool {
         // A model without thinking support omits `thought_level`, so stale levels from the previous
         // model must be cleared rather than left active.
         self.effort_option = None;
         self.efforts.clear();
         self.effort = None;
-        let (mut saw_model, mut saw_effort) = (false, false);
+        let (mut saw_mode, mut saw_model, mut saw_effort) = (false, false, false);
         for option in options {
             if option.get("type").and_then(Value::as_str) != Some("select") { continue; }
             let Some(id) = option.get("id").and_then(Value::as_str) else { continue };
@@ -356,7 +431,10 @@ impl Catalog {
                 Some("mode") => {
                     self.mode_option = Some(id.into());
                     if !choices.is_empty() { self.modes = choices; }
-                    if current.is_some() { self.mode = current; }
+                    if current.is_some() {
+                        saw_mode = true;
+                        self.mode = current;
+                    }
                 }
                 Some("model") => {
                     saw_model = true;
@@ -383,6 +461,7 @@ impl Catalog {
                 }
             }
         }
+        saw_mode
     }
 
     /// Whether the running session can change its model without a restart.
@@ -1299,14 +1378,21 @@ impl Mapper {
                     rows.extend(self.finish());
                     return rows;
                 }
-                // A replayed user message starts a turn, as a live prompt does.
-                if !matches!(self.open, Some((Block::User, _, _, _))) {
-                    rows.extend(self.finish());
-                    self.begin_turn();
-                }
                 if let Some(text) = content_text(update.get("content")) {
+                    if super::antigravity_protocol::is_internal_recovery_prompt(text.trim()) {
+                        return rows;
+                    }
+                    // A replayed user message starts a turn, as a live prompt does.
+                    if !matches!(self.open, Some((Block::User, _, _, _))) {
+                        rows.extend(self.finish());
+                        self.begin_turn();
+                    }
                     rows.push(self.append(Block::User, &text, None));
                 } else if let Some(image) = content_image(update.get("content")) {
+                    if !matches!(self.open, Some((Block::User, _, _, _))) {
+                        rows.extend(self.finish());
+                        self.begin_turn();
+                    }
                     rows.push(self.append_user_image(image));
                 }
             }
@@ -1773,6 +1859,61 @@ mod tests {
         assert!(!conversation_missing(&json!({"code":-32603,"message":"Authentication required"})));
         assert!(!conversation_missing(&json!({"code":-32000,"message":"command not found"})));
         assert!(!conversation_missing(&json!({"code":-32000,"message":"model not found"})));
+    }
+
+    #[test]
+    fn antigravity_cold_model_errors_are_recognized_narrowly() {
+        assert!(antigravity_model_not_ready(&json!({
+            "code": -32603,
+            "message": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        })));
+        assert!(antigravity_model_not_ready(&json!({
+            "code": -32603,
+            "message": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M528: model not found"
+        })));
+        let plan_missing = json!({
+            "code": -32603,
+            "message": "failed to construct executor: plan model not specified; you must specify a valid model"
+        });
+        assert!(antigravity_model_not_ready(&plan_missing));
+        assert!(antigravity_plan_model_missing(&plan_missing));
+        assert!(!antigravity_plan_model_missing(&json!({
+            "code": -32603,
+            "message": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        })));
+        assert!(!antigravity_model_not_ready(&json!({"code": -32602, "message": "Unknown model ID: gemini-99"})));
+        assert!(!antigravity_model_not_ready(&json!({"code": -32000, "message": "Authentication required"})));
+        assert!(!antigravity_model_not_ready(&json!({"code": -32603, "message": "failed to construct executor: permission denied"})));
+
+        assert_eq!(
+            antigravity_cold_model_chunk_error("\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n").as_deref(),
+            Some("failed to construct executor: plan model not specified; you must specify a valid model"),
+        );
+        assert_eq!(
+            antigravity_cold_model_chunk_error("\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\nError ID: edc0f379-1\n").as_deref(),
+            Some("failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"),
+        );
+        assert!(antigravity_cold_model_chunk_error("failed to construct executor: plan model not specified; you must specify a valid model").is_none());
+        assert!(antigravity_cold_model_chunk_error("The error was ⚠ failed to construct executor: plan model not specified").is_none());
+        assert!(antigravity_cold_model_chunk_error("⚠ failed to construct executor: plan model not specified\nHere is why it happened.").is_none());
+        assert!(antigravity_cold_model_chunk_error("⚠ failed to construct executor: permission denied").is_none());
+
+        assert!(antigravity_transient_error(&json!({
+            "code": -32603,
+            "message": "generating and executing: NOT_FOUND (code 404): Requested entity was not found."
+        })));
+        assert!(antigravity_transient_error(&json!({
+            "code": -32603,
+            "message": "modelAPI stream error: INTERNAL (code 500): Internal error encountered."
+        })));
+        assert!(!antigravity_transient_error(&json!({
+            "code": -32603,
+            "message": "RESOURCE_EXHAUSTED (code 429): Resource has been exhausted."
+        })));
+        assert!(!antigravity_transient_error(&json!({
+            "code": -32603,
+            "message": "UNAUTHENTICATED (code 401): Request had invalid authentication credentials."
+        })));
     }
 
     #[test]
